@@ -1,8 +1,8 @@
-# UniFi Network API Documentation (v10.6.106)
+# UniFi Network API Documentation (v11.0.97)
 
 ## Overview
 
-This document provides comprehensive reference documentation for the UniFi Network API version 10.6.106. Each UniFi Application has its own API endpoints running locally on each site, offering detailed analytics and control related to that specific application. For a single endpoint with high-level insights across all your UniFi sites, refer to the [UniFi Site Manager API](https://developer.ui.com/).
+This document provides comprehensive reference documentation for the UniFi Network API version 11.0.97. Each UniFi Application has its own API endpoints running locally on each site, offering detailed analytics and control related to that specific application. For a single endpoint with high-level insights across all your UniFi sites, refer to the [UniFi Site Manager API](https://developer.ui.com/).
 
 ## Operator usage
 
@@ -68,6 +68,10 @@ Treat this as the source of truth for Network API shape when verifying endpoint 
 ---
 
 ## Version History
+
+### v11.0.97 (October 2026)
+
+Verified against the canonical OpenAPI spec snapshot (`scripts/scraped-api-spec-v11.0.97.json`, audit 2026-10-27). Endpoint count unchanged (73 total, 44 paths) — the Integration API surface has been stable since v10.3.55; all 73 operations confirmed covered by this document. Two optional fields were added to the live spec: `reportFlowEnabled` (boolean) on the firewall-policy create/read/patch schemas, and a `DISABLED` enum value on the read-only `Wireless radio overview` schema's `txPowerMode` field. Neither reaches this server's current implementation: firewall policy CRUD and AP radio configuration both call the v2 local API / legacy `rest/device` endpoints rather than the public Integration API paths these fields belong to (`/v1/sites/{siteId}/firewall/policies/*`), per the existing architecture documented in `DEVELOPMENT_PLAN.md` §2.1. Recorded as a documented, not-yet-implemented capability rather than acted on, since confirming the v2/legacy endpoints' own field support needs a live controller. Also reconfirmed Protect unchanged at v7.3.70 against the pinned v7.3.68 snapshot (same 74 operations, 55 paths, 302 schemas, zero property changes). See `DEVELOPMENT_PLAN.md` §2.3 for the full audit findings.
 
 ### v10.6.106 (September 2026)
 
@@ -2103,6 +2107,29 @@ Create a new traffic matching list on a site.
 | `name` | string | Yes (non-empty) |
 | `items` | array | Yes (non-empty) |
 
+**Item shape (issue #282).** Each entry is an object carrying a `type`
+discriminator, not a bare string — the API rejects a string with "Missing
+`$.items[0].type` value". The MCP tools accept plain values (`"80"`,
+`"192.168.3.0/24"`) and map them onto the right object for the list type,
+or accept the objects directly:
+
+| List type | Item types | Value fields |
+|------------|------------|--------------|
+| `PORTS` | `PORT_NUMBER`, `PORT_NUMBER_RANGE` | `value`, or `start`/`stop` |
+| `IPV4_ADDRESSES` | `IP_ADDRESS`, `IP_ADDRESS_RANGE`, `SUBNET` | `value`, or `start`/`stop` |
+| `IPV6_ADDRESSES` | `IP_ADDRESS`, `SUBNET` | `value` |
+
+```json
+{
+  "type": "PORTS",
+  "name": "Common Web Ports",
+  "items": [
+    {"type": "PORT_NUMBER", "value": 80},
+    {"type": "PORT_NUMBER", "value": 443}
+  ]
+}
+```
+
 ### Get Traffic Matching List ✅
 
 Get an existing traffic matching list on a site.
@@ -2677,6 +2704,20 @@ Create a new backup of the specified type.
 
 **Note**: Network backups complete in under 30 seconds, system backups may take 1-3 minutes.
 
+**Note (verified live, issue #281)**: on a UniFi OS console the `cmd/backup`
+response carries a `url` naming the console's own `/dl/` tree, not the
+`/data/backup/` path shown above:
+
+```json
+{"meta": {"rc": "ok"}, "data": [{"url": "/dl/backup/10.6.109.unf"}]}
+```
+
+The backup file is served from `/proxy/network/dl/backup/{filename}`, and
+an automatic backup from `/proxy/network/dl/autobackup/{filename}`. A
+manual backup is named for the version it was taken from (`10.6.109.unf`),
+not the `backup_YYYY-MM-DD_HH-MM-SS.unf` pattern shown above. The
+`/proxy/network/data/backup/{filename}` path answers 404 for both.
+
 ---
 
 ### List Backups ✅
@@ -2693,17 +2734,19 @@ Retrieve metadata for all available backup files.
 ```json
 [
   {
-    "backup_id": "backup_20260124_123456",
-    "filename": "backup_2026-01-24_12-34-56.unf",
-    "backup_type": "NETWORK",
-    "created_at": "2026-01-24T12:34:56Z",
-    "size_bytes": 8456192,
-    "version": "10.6.106",
-    "is_valid": true,
-    "cloud_synced": true
+    "filename": "autobackup_10.6.109_20261101_0630_1793514600049.unf",
+    "time": 1793514600049,
+    "size": 113808,
+    "version": "10.6.109",
+    "cat": null,
+    "datetime": "2026-11-01 06:30"
   }
 ]
 ```
+
+**Note (verified live)**: this is the shape a UniFi OS console answers
+with. The entries carry no per-item URL, so the download path is built
+from the filename — see [Download Backup](#download-backup).
 
 ---
 
@@ -2731,9 +2774,23 @@ Retrieve detailed information about a specific backup.
 Download a backup file to local storage.
 
 - **Method:** `GET`
-- **Endpoint:** `/api/backup/download/{filename}`
+- **Endpoint:** `/proxy/network/dl/autobackup/{filename}` (automatic backup) or `/proxy/network/dl/backup/{filename}` (manual backup)
 - **MCP Tool:** `download_backup()`
 - **Implementation:** v0.2.0 Phase 4 (86% coverage)
+
+**Note (verified live, issue #281)**: a UniFi OS console serves backup
+files from its `/dl/` tree, one directory per kind. The filename goes in
+the path verbatim, and the directory follows the kind of backup:
+
+| Backup | Path |
+|--------|------|
+| Automatic (`autobackup_*.unf`) | `/proxy/network/dl/autobackup/{filename}` |
+| Manual (`<version>.unf`, e.g. `10.6.109.unf`) | `/proxy/network/dl/backup/{filename}` |
+
+The `/api/backup/download/{filename}` route below is the legacy Network
+Application Server surface, not the console's; on a console it does not
+answer. The console's own `cmd/backup` response names the same tree
+(`{"url": "/dl/backup/10.6.109.unf"}`).
 
 **Parameters:**
 
@@ -2748,7 +2805,7 @@ Download a backup file to local storage.
 ```python
 result = await download_backup(
     site_id="default",
-    backup_filename="backup_2026-01-24.unf",
+    backup_filename="autobackup_10.6.109_20261101_0630_1793514600049.unf",
     output_path="unifi_backup.unf",
     settings=settings
 )
@@ -2762,14 +2819,16 @@ print(f"Checksum: {result['checksum']}")
 
 Permanently delete a backup file from controller storage.
 
-- **Method:** `DELETE`
-- **Endpoint:** `/api/backup/delete-backup`
+- **Method:** `POST`
+- **Endpoint:** `/proxy/network/api/s/{site}/cmd/backup` with `{"cmd": "delete-backup", "filename": "..."}` (local) — `/ea/sites/{site}/backups/{filename}` (cloud)
 - **MCP Tool:** `delete_backup()`
 - **Implementation:** v0.2.0 Phase 4 (86% coverage)
 - **Requires:** `confirm=true`
 - **Supports:** `dry_run=true`
 
 **Warning**: This operation cannot be undone. Ensure backup is downloaded or unnecessary before deletion.
+
+**Verified live** on a UniFi OS console (Network 10.6.109): the command is recognised — a wrong payload key answers `400 api.err.Invalid`, an unknown filename answers `404 api.err.NotFound` — and the server reports the backup it cannot find. The route the tool used before, `DELETE /proxy/network/api/backup/delete-backup/{filename}`, answers `401 api.err.NoSiteContext` on a console: it needs a site context it never carried. A console-level manual backup is not in the Network application's backup manager, so the console's own backup API (`/api/backup/*`, which answers `401` to the Network API key) is the only surface that reaches it.
 
 ---
 
@@ -3138,133 +3197,95 @@ List all managed sites with aggregated statistics from the Site Manager API.
 
 ---
 
-### Get Internet Health ✅
+### Get Internet Health
 
-Get internet connectivity health metrics across sites or for a specific site.
+`get_internet_health(site_id=None)` reads the latest available 5-minute record
+from the documented `GET /v1/isp-metrics/5m?duration=24h` endpoint. Without a
+site ID it returns one entry per site in the ISP metrics response; with a site
+ID it returns one entry. It does not run a speed test.
 
-- **Method:** `GET`
-- **Endpoint:** `/v1/internet/health` or `/v1/sites/{siteId}/internet/health`
-- **MCP Tool:** `get_internet_health(site_id=None)`
-- **Implementation:** v0.2.0 Phase 5 (93% coverage)
-
-**Request Body:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `site_id` | string | No | Site identifier (None for aggregate) |
-
-**Response (Aggregate):** `200 OK`
-
-```json
-{
-  "site_id": null,
-  "latency_ms": 25.5,
-  "packet_loss_percent": 0.1,
-  "jitter_ms": 2.3,
-  "bandwidth_up_mbps": 100.0,
-  "bandwidth_down_mbps": 500.0,
-  "status": "healthy",
-  "last_tested": "2026-01-24T12:00:00Z"
-}
-```
-
-**Response (Specific Site):** `200 OK`
+A record can contain latency, packet loss, WAN uptime, and `download_kbps` /
+`upload_kbps`. The latter are reported ISP metrics, not live traffic rates or
+proof of a tested connection speed. Zero or missing speed values become `null`;
+`last_reported` is the metric interval time, while `last_tested` stays `null`.
+There is no explicit health status or jitter in this response, so those values
+remain `unknown` and `null`. A site without a record returns unknown values.
 
 ```json
 {
   "site_id": "site-abc123",
-  "latency_ms": 15.0,
+  "latency_ms": 26.0,
   "packet_loss_percent": 0.0,
-  "jitter_ms": 1.0,
-  "bandwidth_up_mbps": 50.0,
-  "bandwidth_down_mbps": 200.0,
-  "status": "healthy",
-  "last_tested": "2026-01-24T12:00:00Z"
+  "jitter_ms": null,
+  "bandwidth_up_mbps": null,
+  "bandwidth_down_mbps": null,
+  "uptime_percentage": 100.0,
+  "status": "unknown",
+  "last_reported": "2026-11-24T12:05:00Z",
+  "last_tested": null
 }
 ```
 
 ---
 
-### Get Site Health Summary ✅
+### Get Site Health Summary
 
-Get health summary for all sites or a specific site.
+`get_site_health_summary(site_id=None)` reads every page of documented
+`GET /v1/sites`. It returns one summary for a site ID or a list for all sites.
+The `status` describes device availability inferred from counts: all known
+gateways offline means `down`; other offline devices mean `degraded`; known
+positive device counts with no offline devices mean `healthy`. Otherwise it is
+`unknown`. `status_source` is `device_counts` for an inferred status, and
+`status_reason` names the count rule. `reported_internet_issue_count` and
+`reported_internet_issue_types` describe issue entries separately. An entry
+without a current-state marker does not prove an active internet problem.
+The Site Manager response does not provide a last-update time, so
+`last_updated` is `null`.
 
-- **Method:** `GET`
-- **Endpoint:** `/v1/sites/health` or `/v1/sites/{siteId}/health`
-- **MCP Tool:** `get_site_health_summary(site_id=None)`
-- **Implementation:** v0.2.0 Phase 5 (93% coverage)
-
-**Request Body:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `site_id` | string | No | Site identifier (None for all sites) |
-
-**Response (All Sites):** `200 OK`
+The `statistics` structure varies by UniFi Network version. Missing device,
+client, or WAN uptime fields remain `null` rather than becoming zero.
 
 ```json
-[
-  {
-    "site_id": "site-abc123",
-    "site_name": "Main Office",
-    "status": "healthy",
-    "devices_online": 25,
-    "devices_total": 25,
-    "clients_active": 150,
-    "uptime_percentage": 99.9,
-    "last_updated": "2026-01-24T12:00:00Z"
-  },
-  {
-    "site_id": "site-def456",
-    "site_name": "Branch Office",
-    "status": "degraded",
-    "devices_online": 8,
-    "devices_total": 10,
-    "clients_active": 50,
-    "uptime_percentage": 95.0,
-    "last_updated": "2026-01-24T12:00:00Z"
-  }
-]
+{
+  "site_id": "site-abc123",
+  "site_name": "Main Office",
+  "status": "degraded",
+  "status_source": "device_counts",
+  "status_reason": "offline_devices",
+  "reported_internet_issue_count": 2,
+  "reported_internet_issue_types": ["highLatency", "wanDowntime"],
+  "devices_online": 4,
+  "devices_total": 5,
+  "clients_active": 6,
+  "uptime_percentage": 98.5,
+  "last_updated": null
+}
 ```
 
 ---
 
-### Get Cross-Site Statistics ✅
+### Get Cross-Site Statistics
 
-Get aggregated statistics across all managed sites.
-
-- **Method:** `GET`
-- **Endpoint:** `/v1/sites/statistics`
-- **MCP Tool:** `get_cross_site_statistics()`
-- **Implementation:** v0.2.0 Phase 5 (93% coverage)
-
-**Request:** No parameters required.
-
-**Response:** `200 OK`
+`get_cross_site_statistics()` totals the documented `/v1/sites` summaries.
+`sites_unknown` counts sites without enough information for a status.
+`totals_complete=false` means at least one site did not report all device and
+client counts; numeric totals then cover only the available values. Upload and
+download bandwidth totals are `null` because this tool does not measure them.
 
 ```json
 {
-  "total_sites": 5,
-  "sites_healthy": 3,
+  "total_sites": 2,
+  "sites_healthy": 0,
   "sites_degraded": 1,
-  "sites_down": 1,
-  "total_devices": 75,
-  "devices_online": 68,
-  "total_clients": 350,
-  "total_bandwidth_up_mbps": 500.0,
-  "total_bandwidth_down_mbps": 2500.0,
-  "site_summaries": [
-    {
-      "site_id": "site-abc123",
-      "site_name": "Main Office",
-      "status": "healthy",
-      "devices_online": 25,
-      "devices_total": 25,
-      "clients_active": 150,
-      "uptime_percentage": 99.9,
-      "last_updated": "2026-01-24T12:00:00Z"
-    }
-  ]
+  "sites_down": 0,
+  "sites_unknown": 1,
+  "totals_complete": false,
+  "total_devices": 5,
+  "devices_online": 4,
+  "total_clients": 6,
+  "total_bandwidth_up_mbps": null,
+  "total_bandwidth_down_mbps": null,
+  "site_summaries": []
 }
 ```
 
@@ -3353,79 +3374,42 @@ Returns an array of inventory objects for each site.
 
 ---
 
-### Compare Site Performance ✅ 🆕
+### Compare Site Performance
 
-Compare performance metrics across all sites with rankings.
-
-- **Method:** `GET`
-- **Endpoint:** `/v1/sites/performance/compare`
-- **MCP Tool:** `compare_site_performance()`
-- **Implementation:** v0.2.0 Phase 5 (93% coverage)
-
-Analyzes uptime, latency, bandwidth, and health status to identify best and worst performing sites.
-
-**Request:** No parameters required.
-
-**Response:** `200 OK`
+`compare_site_performance()` combines `/v1/sites` with the latest
+`/v1/isp-metrics/5m` records. It ranks only sites with reported WAN uptime;
+if none report uptime, the best and worst sites and average uptime are `null`.
+A missing ISP record leaves latency and bandwidth `null`, but the site still
+appears in `site_metrics`. `avg_bandwidth_up_mbps` and
+`avg_bandwidth_down_mbps` are reported ISP metric values when positive, not a
+connection speed test or current traffic rate. `health_status` has the same
+device availability meaning as the site summary and carries its source, reason,
+and reported issue fields.
 
 ```json
 {
-  "total_sites": 3,
-  "best_performing_site": {
+  "total_sites": 1,
+  "best_performing_site": null,
+  "worst_performing_site": null,
+  "average_uptime": null,
+  "average_latency_ms": null,
+  "site_metrics": [{
     "site_id": "site-abc123",
-    "site_name": "Main Office",
-    "avg_latency_ms": 10.0,
-    "avg_bandwidth_up_mbps": 100.0,
-    "avg_bandwidth_down_mbps": 500.0,
-    "uptime_percentage": 99.9,
-    "device_online_percentage": 100.0,
-    "client_count": 150,
-    "health_status": "healthy"
-  },
-  "worst_performing_site": {
-    "site_id": "site-ghi789",
-    "site_name": "Remote Office",
-    "avg_latency_ms": 150.0,
-    "avg_bandwidth_up_mbps": 20.0,
-    "avg_bandwidth_down_mbps": 100.0,
-    "uptime_percentage": 80.0,
-    "device_online_percentage": 50.0,
-    "client_count": 20,
-    "health_status": "degraded"
-  },
-  "average_uptime": 91.63,
-  "average_latency_ms": 61.67,
-  "site_metrics": [
-    {
-      "site_id": "site-abc123",
-      "site_name": "Main Office",
-      "avg_latency_ms": 10.0,
-      "uptime_percentage": 99.9,
-      "health_status": "healthy"
-    },
-    {
-      "site_id": "site-def456",
-      "site_name": "Branch Office",
-      "avg_latency_ms": 25.0,
-      "uptime_percentage": 95.0,
-      "health_status": "healthy"
-    },
-    {
-      "site_id": "site-ghi789",
-      "site_name": "Remote Office",
-      "avg_latency_ms": 150.0,
-      "uptime_percentage": 80.0,
-      "health_status": "degraded"
-    }
-  ]
+    "site_name": "Older console",
+    "avg_latency_ms": null,
+    "avg_bandwidth_up_mbps": null,
+    "avg_bandwidth_down_mbps": null,
+    "uptime_percentage": null,
+    "device_online_percentage": null,
+    "client_count": null,
+    "health_status": "unknown",
+    "health_status_source": null,
+    "health_status_reason": null,
+    "reported_internet_issue_count": null,
+    "reported_internet_issue_types": null
+  }]
 }
 ```
-
-**Use Cases:**
-- Identify sites needing infrastructure upgrades
-- Compare performance across geographic regions
-- Track improvement over time
-- SLA compliance monitoring
 
 ---
 
@@ -3986,6 +3970,8 @@ curl -L -g "https://api.ui.com/v1/isp-metrics/{type}/query" \-H "Accept: applica
 ---
 
 ### List SD-WAN Configs
+
+**Implementation reconciliation (2026-11-08, `311fce7`):** The official Site Manager v1.0.0 OpenAPI at https://developer.ui.com/site-manager/v1.0.0/openapi.json defines GET `/v1/sd-wan-configs`, GET `/v1/sd-wan-configs/{id}`, and GET `/v1/sd-wan-configs/{id}/status` against `https://api.ui.com`. The repository client formerly used `/v1/sdwan/configs`, while this document already had the official paths. The list returns `{data: [{id, name, type}], httpStatusCode, traceId}` and declares no pagination. Detail includes settings/hubs/spokes; status includes generation/application and tunnel records, not a single fabricated deployment health. This is config/status read coverage only, not typed destination/performance policy support or policy authoring. Local mocks do not prove account-level interoperability.
 
 Endpoints combined into Ansible Modules for customized workflows.
 

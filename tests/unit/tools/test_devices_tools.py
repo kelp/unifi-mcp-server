@@ -13,7 +13,12 @@ from src.tools.devices import (
     list_pending_devices,
     search_devices,
 )
-from src.utils.exceptions import ResourceNotFoundError, ValidationError
+from src.utils.exceptions import (
+    APIError,
+    AuthenticationError,
+    ResourceNotFoundError,
+    ValidationError,
+)
 
 
 @pytest.fixture
@@ -270,6 +275,32 @@ class TestGetDeviceStatistics:
             assert result["device_id"] == DEVICE_ID_2
 
     @pytest.mark.asyncio
+    async def test_get_device_statistics_by_integration_uuid(self, mock_settings):
+        """The listing reports the device under its integration UUID.
+
+        The tool used to match the legacy ObjectId only, so the UUID the
+        listing handed out was refused by the tool that consumes it.
+        """
+        device = {
+            "id": "f1364b54-bdb9-34f8-9f87-35da273426f6",
+            "external_id": "f1364b54-bdb9-34f8-9f87-35da273426f6",
+            "name": "Home AP",
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "uptime": 86400,
+        }
+        mock_response = {"data": [device]}
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client_class.return_value = create_mock_client(mock_response)
+
+            result = await get_device_statistics(
+                "site-1", "f1364b54-bdb9-34f8-9f87-35da273426f6", mock_settings
+            )
+
+            assert result["device_id"] == "f1364b54-bdb9-34f8-9f87-35da273426f6"
+            assert result["uptime"] == 86400
+
+    @pytest.mark.asyncio
     async def test_get_device_statistics_not_found(self, mock_settings):
         mock_response = {"data": [make_device(DEVICE_ID_1)]}
 
@@ -312,6 +343,186 @@ class TestListDevicesByType:
             result = await list_devices_by_type("site-1", "uap", mock_settings)
 
             assert [d["id"] for d in result] == ["ap-1", "ap-2"]
+
+    @pytest.mark.asyncio
+    async def test_list_devices_by_type_without_an_id(self, mock_settings):
+        """A controller that leaves the id out of the list is answered anyway.
+
+        Ubiquiti's specification has the id in the device overview, but a
+        console on Network 10.6.109 answers the list without one, and the
+        record used to fail the model's validation.
+        """
+        listed = make_listed_device("ap-1", "AP-1")
+        listed.pop("id")
+        listed["macAddress"] = "8c:30:66:9c:9b:46"
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client = create_mock_client({"data": [listed]})
+            mock_client.get = AsyncMock(
+                side_effect=[
+                    {"data": [listed]},
+                    {"data": [{"_id": DEVICE_ID_1, "mac": "8c:30:66:9c:9b:46"}]},
+                ]
+            )
+            mock_client_class.return_value = mock_client
+
+            result = await list_devices_by_type("site-1", "uap", mock_settings)
+
+            assert result[0]["id"] == DEVICE_ID_1
+            assert result[0]["name"] == "AP-1"
+
+    @pytest.mark.asyncio
+    async def test_list_devices_by_type_does_not_read_the_legacy_list_unless_it_must(
+        self, mock_settings
+    ):
+        """The legacy list is only read when a record has no id."""
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client = create_mock_client({"data": [make_listed_device("ap-1")]})
+            mock_client_class.return_value = mock_client
+
+            await list_devices_by_type("site-1", "uap", mock_settings)
+
+            mock_client.get.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_list_devices_by_type_fills_only_the_records_that_need_it(self, mock_settings):
+        """A record that already has an id keeps it."""
+        with_id = make_listed_device("ap-1", "AP-1")
+        without_id = make_listed_device("ap-2", "AP-2")
+        without_id.pop("id")
+        without_id["macAddress"] = "8c:30:66:9c:9b:46"
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client = create_mock_client({"data": [with_id, without_id]})
+            mock_client.get = AsyncMock(
+                side_effect=[
+                    {"data": [with_id, without_id]},
+                    {"data": [{"_id": DEVICE_ID_1, "mac": "8c:30:66:9c:9b:46"}]},
+                ]
+            )
+            mock_client_class.return_value = mock_client
+
+            result = await list_devices_by_type("site-1", "uap", mock_settings)
+
+            assert [d["id"] for d in result] == ["ap-1", DEVICE_ID_1]
+
+    @pytest.mark.asyncio
+    async def test_list_devices_by_type_keeps_a_record_the_legacy_list_does_not_match(
+        self, mock_settings
+    ):
+        """A device the legacy list does not know is still returned."""
+        listed = make_listed_device("ap-1", "AP-1")
+        listed.pop("id")
+        listed["macAddress"] = "8c:30:66:9c:9b:46"
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client = create_mock_client({"data": [listed]})
+            mock_client.get = AsyncMock(
+                side_effect=[
+                    {"data": [listed]},
+                    {"data": [{"_id": DEVICE_ID_2, "mac": "00:11:22:33:44:55"}]},
+                ]
+            )
+            mock_client_class.return_value = mock_client
+
+            result = await list_devices_by_type("site-1", "uap", mock_settings)
+
+            assert result[0]["name"] == "AP-1"
+            assert "id" not in result[0]
+
+    @pytest.mark.asyncio
+    async def test_list_devices_by_type_skips_junk_in_the_legacy_list(self, mock_settings):
+        """A legacy list that is not made of records is tolerated."""
+        listed = make_listed_device("ap-1", "AP-1")
+        listed.pop("id")
+        listed["macAddress"] = "8c:30:66:9c:9b:46"
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client = create_mock_client({"data": [listed]})
+            mock_client.get = AsyncMock(
+                side_effect=[
+                    {"data": [listed]},
+                    {"data": ["junk", {"mac": "8c:30:66:9c:9b:46"}]},
+                ]
+            )
+            mock_client_class.return_value = mock_client
+
+            result = await list_devices_by_type("site-1", "uap", mock_settings)
+
+            assert result[0]["name"] == "AP-1"
+            assert "id" not in result[0]
+
+    @pytest.mark.asyncio
+    async def test_list_devices_by_type_survives_a_legacy_list_that_cannot_be_read(
+        self, mock_settings
+    ):
+        """A record with no id and no legacy list is still returned."""
+        listed = make_listed_device("ap-1")
+        listed.pop("id")
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client = create_mock_client({"data": [listed]})
+            mock_client.get = AsyncMock(
+                side_effect=[
+                    {"data": [listed]},
+                    APIError("stat/device is not readable"),
+                ]
+            )
+            mock_client_class.return_value = mock_client
+
+            result = await list_devices_by_type("site-1", "uap", mock_settings)
+
+            assert result[0]["name"] == "Test Device"
+            assert "id" not in result[0]
+
+    @pytest.mark.asyncio
+    async def test_list_devices_by_type_survives_a_legacy_list_that_refuses_the_key(
+        self, mock_settings
+    ):
+        """The enrichment is optional: a 401 on it must not fail the call.
+
+        AuthenticationError is not an APIError subclass, and a controller
+        may answer the legacy route with 401/403 while the integration
+        API works fine.
+        """
+        listed = make_listed_device("ap-1")
+        listed.pop("id")
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client = create_mock_client({"data": [listed]})
+            mock_client.get = AsyncMock(
+                side_effect=[
+                    {"data": [listed]},
+                    AuthenticationError("stat/device refused the API key"),
+                ]
+            )
+            mock_client_class.return_value = mock_client
+
+            result = await list_devices_by_type("site-1", "uap", mock_settings)
+
+            assert result[0]["name"] == "Test Device"
+            assert "id" not in result[0]
+
+    @pytest.mark.asyncio
+    async def test_get_device_details_by_mac_survives_a_refused_legacy_list(self, mock_settings):
+        """A MAC lookup must not need the legacy list to succeed."""
+        listed = make_listed_device("ap-1", "AP-1")
+        listed.pop("id")
+        listed["macAddress"] = "aa:bb:cc:dd:ee:ff"
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client = create_mock_client({"data": [listed]})
+            mock_client.get = AsyncMock(
+                side_effect=[
+                    {"data": [listed]},
+                    AuthenticationError("stat/device refused the API key"),
+                ]
+            )
+            mock_client_class.return_value = mock_client
+
+            result = await get_device_details("site-1", "aa:bb:cc:dd:ee:ff", mock_settings)
+
+            assert result["name"] == "AP-1"
 
     @pytest.mark.asyncio
     async def test_list_devices_by_type_case_insensitive(self, mock_settings):
@@ -596,6 +807,35 @@ class TestListPendingDevices:
             assert {d["name"] for d in result} == {"New AP", "New Switch"}
             called_url = mock_client.get.call_args[0][0]
             assert called_url == "/ea/sites/site-1/stat/device"
+
+    @pytest.mark.asyncio
+    async def test_list_pending_device_without_id(self, mock_settings):
+        """An unadopted device has no controller ``_id`` yet; it is keyed by MAC.
+
+        Seen on a UDM Pro running Network 5.1.33: with one device pending
+        adoption, the tool failed with ``1 validation error for Device: _id
+        Field required``.
+        """
+        pending = {
+            "mac": "74:83:c2:aa:bb:cc",
+            "model": "U7PG2",
+            "type": "uap",
+            "ip": "192.168.2.57",
+            "state": 1,
+            "adopted": False,
+            "version": "6.6.77.15402",
+        }
+        mock_response = {"data": [pending, {**make_device("adopted-1"), "adopted": True}]}
+
+        with patch("src.tools.devices.UniFiClient") as mock_client_class:
+            mock_client_class.return_value = create_mock_client(mock_response)
+
+            result = await list_pending_devices("site-1", mock_settings)
+
+        assert len(result) == 1
+        assert result[0]["mac"] == "74:83:c2:aa:bb:cc"
+        assert result[0]["id"] is None
+        assert result[0]["adopted"] is False
 
     @pytest.mark.asyncio
     async def test_list_pending_devices_all_adopted(self, mock_settings):

@@ -22,7 +22,6 @@ class ProtectCamera(BaseModel):
     led_settings: dict[str, Any] | None = Field(None, alias="ledSettings")
     lcd_message: dict[str, Any] | None = Field(None, alias="lcdMessage")
     active_patrol_slot: int | None = Field(None, alias="activePatrolSlot")
-    video_mode: str | None = Field(None, alias="videoMode")
     hdr_type: str | None = Field(None, alias="hdrType")
     has_package_camera: bool | None = Field(None, alias="hasPackageCamera")
     smart_detect_settings: dict[str, Any] | None = Field(None, alias="smartDetectSettings")
@@ -42,6 +41,14 @@ class ProtectCamera(BaseModel):
     )
     firmware_version: str | None = Field(
         None, alias="firmwareVersion", description="Firmware version (not in 7.3.70 spec)"
+    )
+    video_mode: str | None = Field(
+        None,
+        alias="videoMode",
+        description=(
+            "Current video mode (default, highFps, sport, slowShutter, "
+            "lprReflex, lprNoneReflex, antiFlicker)"
+        ),
     )
 
     model_config = ConfigDict(populate_by_name=True, extra="allow")

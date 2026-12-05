@@ -9,7 +9,7 @@ Protect tools talk to the Protect integration API on the local console. Read thi
 
 ## Module map
 
-15 modules, 72 functions, 71 registered tool names.
+16 modules, 80 functions, 88 registered tool names.
 
 | Module | Tools | Examples |
 |--------|-------|----------|
@@ -18,14 +18,15 @@ Protect tools talk to the Protect integration API on the local console. Read thi
 | `src/tools/protect_bridges.py` | 3 | `get_protect_bridge`, `update_protect_bridge` |
 | `src/tools/protect_cameras.py` | 2 | `list_protect_cameras`, `get_protect_camera` |
 | `src/tools/protect_devices.py` | 13 | `list_protect_devices`, `update_protect_light`, `get_protect_chime` |
-| `src/tools/protect_events.py` | 7 | `list_protect_events`, `send_protect_alarm_webhook` |
+| `src/tools/protect_events.py` | 7 | `list_protect_events`, `list_protect_model_updates`, `send_protect_alarm_webhook` |
+| `src/tools/protect_external_arm.py` | 7 | `list_protect_external_arm_profiles`, `arm_protect_external_arm_profile` |
 | `src/tools/protect_fobs.py` | 3 | `update_protect_fob` |
 | `src/tools/protect_link_stations.py` | 3 | `update_protect_link_station` |
 | `src/tools/protect_nvr.py` | 2 | `list_protect_nvrs`, `get_protect_nvr` |
 | `src/tools/protect_pos.py` | 1 | `ingest_pos_transaction` |
 | `src/tools/protect_relays.py` | 4 | `update_protect_relay`, `activate_protect_relay_output` |
 | `src/tools/protect_sirens.py` | 6 | `play_protect_siren`, `stop_protect_siren` |
-| `src/tools/protect_speakers.py` | 4 | `update_protect_speaker` |
+| `src/tools/protect_speakers.py` | 5 | `update_protect_speaker`, `stop_protect_speaker_siren` |
 | `src/tools/protect_users.py` | 4 | `list_protect_users`, `list_protect_ulp_users` |
 | `src/tools/protect_views.py` | 8 | `get_protect_meta_info`, `create_protect_live_view` |
 
@@ -38,13 +39,16 @@ MCP resources for Protect are in `src/resources/protect.py`. The raw `connector_
 - A new module goes into three places in `src/main.py`: `_LOCAL_TOOL_MODULES`, the `protect` profile and the `system` profile.
 - Protect reads are not cached. Protect modules are not in `CACHED_MODULES` (`src/cache.py`).
 
-## HTTP
+## HTTP and WebSocket transports
 
 - Use `ProtectClient` from `src/api/protect_client.py`, not `UniFiClient`.
 - Build every path with `settings.get_protect_integration_path("<endpoint>")`. In local mode that gives `/proxy/protect/integration/v1/<endpoint>`.
-- Call `await client.authenticate()` first; it checks access with a GET to `cameras`.
+- For ordinary HTTP tools, call `await client.authenticate()` first; it checks access with a GET to `cameras`.
 - Send bodies with `json_data=`, not `json=`.
-- A status of 400 or more raises `APIError`.
+- A status of 400 or more raises `APIError`. A successful 204 or other empty response returns `{}` rather than attempting JSON decoding.
+- The `/subscribe/devices`, `/subscribe/events`, and `/subscribe/updates` routes are WebSocket subscriptions even though OpenAPI describes their upgrade handshake as GET. Never issue an ordinary HTTP GET to claim subscription coverage.
+- WebSocket subscriptions require direct local-console access. Ubiquiti's Cloud Connector does not proxy upgrades, so fail explicitly in cloud mode and never fall back to polling.
+- `ProtectClient.sample_model_updates()` owns URL conversion, API-key upgrade headers, TLS policy, bounded collection, frame validation, and close cleanup for `/subscribe/updates`.
 
 ```python
 async with ProtectClient(settings) as client:
@@ -97,11 +101,14 @@ A read tool that returns camera images, stream URLs or another way to get live v
 
 ## Gotchas
 
-- The spec baseline is Protect v7.3.68 (`scripts/protect-api-spec-v7.3.68.json`). Check an endpoint there before you call it.
-- The Phase 5a write paths are tested against mocks only; nobody has verified them on hardware. Say so when you change one.
+- The spec baseline is Protect v7.4.110 (`scripts/protect-api-spec-v7.4.110.json`). Check an endpoint there before you call it. The v7.4.96, v7.3.68 and v7.3.70 snapshots remain for diffs; 7.4.110 changed only the external arm profile PIN fields and the fob keypad indicators.
+- PIN arguments (`pin_code`, `pin_codes`) are credentials. Keep them in `CREDENTIAL_FIELDS` (`src/utils/sanitize.py`), out of dry-run previews, and out of every response.
+- The Phase 5a write paths and the 7.4.96 external arm / speaker stop-siren writes are tested against mocks only; nobody has verified them on hardware. Say so when you change one.
 - `get_protect_arm_profile` reads the arm profile list and filters it, because the spec has no GET on `arm-profiles/{id}`.
+- Read `nvr.featureFlags.useExternalAlarmManager` before choosing local `arm-profiles` versus `external/arm-profiles`.
 - `docs/UNIFI_API.md` still calls Protect v7 "planned" near its start, which contradicts its later Phase 5a section.
 
 ## Known defects (not fixed)
 
+- `list_protect_events` and `list_protect_device_updates` still issue ordinary HTTP GETs to `/subscribe/events` and `/subscribe/devices`, although the pinned Protect spec classifies both as WebSocket subscriptions. The corrected `/subscribe/updates` implementation must not be treated as evidence that those two older tools stream successfully.
 - `list_protect_device_updates` is defined once, in `src/tools/protect_devices.py`. `src/tools/protect_events.py` imports it for its two compatibility wrappers; `register_module_tools` skips imported functions, so it registers once. `TestToolModuleSets` in `tests/unit/test_main_runtime.py` fails if a tool name is defined in two modules.

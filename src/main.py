@@ -20,13 +20,17 @@ from fastmcp import FastMCP
 
 from .a2a import A2AState
 from .a2a.audit import get_audit_logger
-from .a2a.auth import AuthManager
+from .a2a.auth import AuthManager, current_caller_role
+from .a2a.capabilities import iter_registered_tools
+from .a2a.executor import build_tool_executor
 from .a2a.route_policy import ConfirmationWorkflow, SafetyController
+from .access import ROLES
 from .api.pool import ClientPool
 from .config import APIType, Settings, TransportMode
 from .fleet import EnvRegistry
 from .fleet.router import FleetRouter
 from .fleet.tools import register_fleet_tools
+from .prompts import register_prompts
 from .resources import ClientsResource, DevicesResource, NetworksResource, SitesResource
 from .resources import protect as protect_resource
 from .resources import site_manager as site_manager_resource
@@ -56,10 +60,14 @@ from .tools import firewall_policies as firewall_policies_tools
 from .tools import firewall_zones as firewall_zones_tools
 from .tools import innerspace as innerspace_tools
 from .tools import integration_api as integration_api_tools
+from .tools import inventory_evidence as inventory_evidence_tools
 from .tools import mac_tags as mac_tags_tools
+from .tools import matter as matter_tools
 from .tools import mobility as mobility_tools
+from .tools import netflow as netflow_tools
 from .tools import network_config as network_config_tools
 from .tools import networks as networks_tools
+from .tools import packet_capture as packet_capture_tools
 from .tools import port_forwarding as port_fwd_tools
 from .tools import port_profiles as port_profile_tools
 from .tools import protect_alarm as protect_alarm_tools
@@ -68,6 +76,7 @@ from .tools import protect_bridges as protect_bridges_tools
 from .tools import protect_cameras as protect_cameras_tools
 from .tools import protect_devices as protect_devices_tools
 from .tools import protect_events as protect_events_tools
+from .tools import protect_external_arm as protect_external_arm_tools
 from .tools import protect_fobs as protect_fobs_tools
 from .tools import protect_link_stations as protect_link_stations_tools
 from .tools import protect_nvr as protect_nvr_tools
@@ -93,6 +102,10 @@ from .tools import wans as wans_tools
 from .tools import wifi as wifi_tools
 from .utils import get_logger
 from .utils.audit import get_audit_logger as get_tool_audit_logger
+
+#: The roles in ascending order of privilege. A caller at a higher role
+#: satisfies a requirement for a lower one.
+ROLE_ORDER: tuple[str, ...] = ROLES
 
 # ---------------------------------------------------------------------------
 # Initialisation
@@ -126,6 +139,11 @@ if settings.cache_enabled and (settings.redis_url or "redis_host" in settings.mo
 
     read_cache = ReadCache.from_settings(settings)
 
+#: The mounted webhook receiver, when ``WEBHOOK_SECRET`` is set and a network
+#: transport is in use. Set by :func:`register_webhook_route`; the lifespan
+#: drains its in-flight Redis publishes on shutdown.
+webhook_receiver: Any = None
+
 
 @contextlib.asynccontextmanager
 async def _lifespan(server: Any) -> AsyncIterator[None]:
@@ -149,6 +167,8 @@ async def _lifespan(server: Any) -> AsyncIterator[None]:
                 health_listener.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await health_listener
+            if webhook_receiver is not None:
+                await webhook_receiver.aclose()
             await client_pool.aclose()
             if hasattr(fleet_registry, "stop"):
                 await fleet_registry.stop()
@@ -264,6 +284,46 @@ def ensure_network_transport_authenticated(current_settings: Settings, auth_prov
         )
 
 
+def _role_from_claims(claims: Any) -> str | None:
+    """Return the role carried by a verified bearer token's claims.
+
+    Args:
+        claims: The claims of the verified token.
+
+    Returns:
+        The role name, or None when the token carries no role.
+    """
+    if not isinstance(claims, dict):
+        return None
+    for key in ("static_role", "role"):
+        value = claims.get(key)
+        if value:
+            return str(value)
+    return None
+
+
+def _role_grants(role: str | None, required: str) -> bool:
+    """Return whether a role is at or above a required role.
+
+    The role table is the server's own, so an A2A route and an MCP tool
+    call are gated the same way. Roles are ordered
+    viewer < operator < admin < fleet-admin; a caller at a higher role
+    satisfies a lower requirement.
+
+    Args:
+        role: The caller's role, or None when it could not be resolved.
+        required: The role the route requires.
+
+    Returns:
+        True when the caller's role satisfies the requirement.
+    """
+    if role is None:
+        return False
+    if role not in ROLE_ORDER:
+        return False
+    return ROLE_ORDER.index(role) >= ROLE_ORDER.index(required)
+
+
 def register_a2a_routes(server: FastMCP, state: A2AState, auth_provider: Any) -> None:
     """Register the /a2a/* HTTP endpoints on a FastMCP server.
 
@@ -292,25 +352,52 @@ def register_a2a_routes(server: FastMCP, state: A2AState, auth_provider: Any) ->
 
     def _bearer_required(
         handler: Callable[[Request], Awaitable[Response]],
+        *,
+        required_role: str | None = None,
     ) -> Callable[[Request], Awaitable[Response]]:
         async def wrapper(request: Request) -> Response:
             scheme, _, token = request.headers.get("authorization", "").partition(" ")
+            role: str | None = None
             if scheme.lower() != "bearer" or not token.strip():
                 authorized = False
             else:
-                authorized = await auth_provider.verify_token(token.strip()) is not None
+                verified = await auth_provider.verify_token(token.strip())
+                authorized = verified is not None
+                if authorized is not None and verified is not None:
+                    role = _role_from_claims(verified.claims)
             if not authorized:
                 return JSONResponse(
                     {"error": "invalid_token", "error_description": "Authentication required"},
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
-            return await handler(request)
+            if required_role is not None and not _role_grants(role, required_role):
+                return JSONResponse(
+                    {
+                        "error": "insufficient_scope",
+                        "error_description": (
+                            f"This endpoint requires the '{required_role}' role."
+                        ),
+                    },
+                    status_code=403,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            # The role is bound to the request so the A2A authorization
+            # layer can use the caller's real role instead of one the
+            # request body asserts.
+            role_token = current_caller_role.set(role)
+            try:
+                return await handler(request)
+            finally:
+                current_caller_role.reset(role_token)
 
         return wrapper
 
     async def _a2a_agent_card(request: Request) -> Response:
-        return JSONResponse(get_agent_card_handler())
+        return JSONResponse(get_agent_card_handler(state))
+
+    async def _a2a_well_known(request: Request) -> Response:
+        return JSONResponse(get_agent_card_handler(state))
 
     async def _a2a_discover(request: Request) -> Response:
         body = await request.body()
@@ -329,14 +416,17 @@ def register_a2a_routes(server: FastMCP, state: A2AState, auth_provider: Any) ->
         payload = dict(request.query_params)
         return JSONResponse(await get_audit_handler(payload, state=state))
 
-    for path, methods, handler in (
-        ("/a2a/agent-card", ["GET"], _a2a_agent_card),
-        ("/a2a/discover", ["POST"], _a2a_discover),
-        ("/a2a/delegate", ["POST"], _a2a_delegate),
-        ("/a2a/confirm", ["POST"], _a2a_confirm),
-        ("/a2a/audit", ["GET"], _a2a_audit),
+    for path, methods, handler, required_role in (
+        ("/a2a/agent-card", ["GET"], _a2a_agent_card, None),
+        ("/.well-known/agent-card.json", ["GET"], _a2a_well_known, None),
+        ("/a2a/discover", ["POST"], _a2a_discover, None),
+        ("/a2a/delegate", ["POST"], _a2a_delegate, None),
+        ("/a2a/confirm", ["POST"], _a2a_confirm, None),
+        ("/a2a/audit", ["GET"], _a2a_audit, "admin"),
     ):
-        server.custom_route(path, methods=methods)(_bearer_required(handler))
+        server.custom_route(path, methods=methods)(
+            _bearer_required(handler, required_role=required_role)
+        )
 
 
 def register_metrics_route(server: FastMCP, auth_provider: Any) -> None:
@@ -424,11 +514,17 @@ def register_webhook_route(server: FastMCP, current_settings: Settings) -> Any:
     if not current_settings.webhook_secret:
         return None
 
+    from .fleet.bus import WebhookBus
     from .webhooks import WebhookEventHandler, WebhookReceiver
 
-    receiver = WebhookReceiver(current_settings)
+    global webhook_receiver
+
+    event_bus = WebhookBus.from_settings(current_settings)
+    receiver = WebhookReceiver(current_settings, event_bus=event_bus)
     WebhookEventHandler(current_settings, read_cache=read_cache).register_default_handlers(receiver)
     server.custom_route(receiver.path, methods=["POST"])(receiver.handle_request)
+    # The lifespan drains the receiver's in-flight Redis publishes on shutdown.
+    webhook_receiver = receiver
     return receiver
 
 
@@ -519,8 +615,11 @@ _LOCAL_TOOL_MODULES = [
     firewall_policies_tools,
     firewall_zones_tools,
     mac_tags_tools,
+    matter_tools,
     network_config_tools,
+    netflow_tools,
     networks_tools,
+    packet_capture_tools,
     port_fwd_tools,
     port_profile_tools,
     protect_devices_tools,
@@ -530,6 +629,7 @@ _LOCAL_TOOL_MODULES = [
     protect_nvr_tools,
     protect_sirens_tools,
     protect_alarm_tools,
+    protect_external_arm_tools,
     protect_alarm_hubs_tools,
     protect_bridges_tools,
     protect_fobs_tools,
@@ -552,6 +652,12 @@ _LOCAL_TOOL_MODULES = [
     wifi_tools,
 ]
 
+# EV-03 uses a single environment-backed local controller only. Never expose
+# its structured collection through the fleet/mixed registry until scope and
+# authorization isolation have a separately reviewed implementation.
+if settings.api_type == APIType.LOCAL and not settings.database_url and not settings.mixed_mode:
+    _LOCAL_TOOL_MODULES.append(inventory_evidence_tools)
+
 # ---------------------------------------------------------------------------
 # Profile-based module filtering (UNIFI_PROFILE env var)
 #
@@ -567,8 +673,11 @@ _PROFILE_MODULES: dict[str, list[Any]] = {
         clients_tools,
         dhcp_tools,
         dns_tools,
+        matter_tools,
         network_config_tools,
+        netflow_tools,
         networks_tools,
+        packet_capture_tools,
         vouchers_tools,
         wans_tools,
         wifi_tools,
@@ -582,6 +691,7 @@ _PROFILE_MODULES: dict[str, list[Any]] = {
         port_profile_tools,
         switching_tools,
         topology_tools,
+        inventory_evidence_tools,
     ],
     "security": [
         acls_tools,
@@ -614,6 +724,7 @@ _PROFILE_MODULES: dict[str, list[Any]] = {
         protect_nvr_tools,
         protect_sirens_tools,
         protect_alarm_tools,
+        protect_external_arm_tools,
         protect_alarm_hubs_tools,
         protect_bridges_tools,
         protect_fobs_tools,
@@ -638,6 +749,7 @@ _PROFILE_MODULES: dict[str, list[Any]] = {
         protect_nvr_tools,
         protect_sirens_tools,
         protect_alarm_tools,
+        protect_external_arm_tools,
         protect_alarm_hubs_tools,
         protect_bridges_tools,
         protect_fobs_tools,
@@ -685,12 +797,50 @@ if settings.read_only:
     logger.info("Read-only mode enabled (UNIFI_READ_ONLY) - mutating tools will not be registered")
 
 _TOOL_MODULES: list[Any] = []
-if settings.api_type in (APIType.CLOUD_V1, APIType.CLOUD_EA):
-    _base_modules = list(_CLOUD_TOOL_MODULES)
-    if _active_profile and _active_profile not in ("all", ""):
-        _profile_set = set(_PROFILE_MODULES.get(_active_profile, []))
-        _base_modules = [m for m in _base_modules if m in _profile_set] or _base_modules
-    _TOOL_MODULES = _base_modules
+
+
+def _apply_profile(modules: list[Any]) -> list[Any]:
+    """Narrow ``modules`` to the active ``UNIFI_PROFILE``, if one is set.
+
+    An unrecognised profile, or one that matches nothing in ``modules``, leaves
+    the list unchanged rather than registering an empty server.
+
+    Args:
+        modules: The candidate tool modules for this API mode
+
+    Returns:
+        The profile's subset of ``modules``, or ``modules`` unchanged
+    """
+    if not _active_profile or _active_profile in ("all", ""):
+        return modules
+    profile_set = set(_PROFILE_MODULES.get(_active_profile, []))
+    return [m for m in modules if m in profile_set] or modules
+
+
+# Which tool modules this process exposes. Normally this follows the single base
+# UNIFI_API_TYPE. UNIFI_MIXED_MODE registers the union instead, for a fleet whose
+# registry holds both cloud controllers and local gateways: without it the
+# local-only modules are absent on a cloud-typed server, so a registered local
+# gateway is routable but most of its tools do not exist (DEVELOPMENT_PLAN.md
+# Phase 5.6).
+_cloud_base = settings.api_type in (APIType.CLOUD_V1, APIType.CLOUD_EA)
+if settings.mixed_mode:
+    _TOOL_MODULES = _apply_profile(list(_CLOUD_TOOL_MODULES) + list(_LOCAL_TOOL_MODULES))
+    logger.info(
+        f"Mixed API mode (UNIFI_MIXED_MODE, base {settings.api_type.value})"
+        + (f", profile={_active_profile}" if _active_profile else "")
+        + f" - registering {len(_TOOL_MODULES)} tool module(s): cloud and local tools "
+        "are both exposed, and each call is routed to its controller"
+    )
+    for _module in _TOOL_MODULES:
+        # get_site_statistics is excluded only on a cloud-typed base, where its
+        # endpoints 404; in mixed mode a local controller can still serve it, so
+        # the exclusion is dropped and a cloud-routed call surfaces the 404.
+        register_module_tools(
+            mcp, _module, settings, router=fleet_router, pool=client_pool, read_cache=read_cache
+        )
+elif _cloud_base:
+    _TOOL_MODULES = _apply_profile(list(_CLOUD_TOOL_MODULES))
     logger.info(
         f"Cloud API mode ({settings.api_type.value})"
         + (f", profile={_active_profile}" if _active_profile else "")
@@ -714,12 +864,7 @@ if settings.api_type in (APIType.CLOUD_V1, APIType.CLOUD_EA):
                 mcp, _module, settings, router=fleet_router, pool=client_pool, read_cache=read_cache
             )
 else:
-    _all_local = list(_CLOUD_TOOL_MODULES) + list(_LOCAL_TOOL_MODULES)
-    if _active_profile and _active_profile not in ("all", ""):
-        _profile_set = set(_PROFILE_MODULES.get(_active_profile, []))
-        _TOOL_MODULES = [m for m in _all_local if m in _profile_set] or _all_local
-    else:
-        _TOOL_MODULES = _all_local
+    _TOOL_MODULES = _apply_profile(list(_CLOUD_TOOL_MODULES) + list(_LOCAL_TOOL_MODULES))
     logger.info(
         "Local API mode"
         + (f", profile={_active_profile}" if _active_profile else "")
@@ -744,12 +889,29 @@ if settings.database_url:
     )
 
 # ---------------------------------------------------------------------------
+# Native MCP prompts
+# ---------------------------------------------------------------------------
+
+# Registered after the tools, because a workflow is only advertised when the
+# tools it needs are actually registered on this server. The prompt catalog
+# therefore follows the API mode, the profile and the read-only and dry-run
+# settings automatically, without a second copy of that logic.
+register_prompts(mcp, settings)
+
+# ---------------------------------------------------------------------------
 # Resource handlers
 # ---------------------------------------------------------------------------
 
 sites_resource = SitesResource(settings)
 site_manager_res = site_manager_resource.SiteManagerResource(settings)
 
+# The local resources are gated on the base API type, not on mixed mode. They
+# take no `controller` argument and are built from the process-wide settings,
+# so under a cloud base they would be constructed against the cloud URL and
+# could not reach a registered gateway: `get_traffic_flows` would raise
+# NotImplementedError outright. Advertising them would promise a surface that
+# cannot work. Mixed mode widens the *tool* surface, which is routed per call;
+# use a tool with `controller=<name>` to read a specific gateway.
 if settings.api_type == APIType.LOCAL:
     devices_resource = DevicesResource(settings)
     clients_resource = ClientsResource(settings)
@@ -1006,13 +1168,24 @@ def main() -> None:
     # ---------------------------------------------------------------------------
     # A2A protocol HTTP routes (registered when not in stdio mode)
     # ---------------------------------------------------------------------------
+    a2a_auth_manager = AuthManager()
+    # The A2A authorization layer resolves a tool's risk tier from the tool
+    # itself, so it needs the live tool surface. The registry's own tier
+    # table covers most tools; the fleet tools and the health check
+    # register by another path and are covered by this.
+    a2a_auth_manager.register_tools({tool.name: tool for tool in iter_registered_tools(mcp)}, mcp)
     a2a_state = A2AState(
         settings=settings,
         audit_logger=get_audit_logger(),
-        auth_manager=AuthManager(),
-        safety_controller=SafetyController(),
+        auth_manager=a2a_auth_manager,
+        safety_controller=SafetyController(settings=settings),
         confirmation_workflow=ConfirmationWorkflow(),
+        tool_executor=build_tool_executor(mcp),
+        mcp=mcp,
     )
+    # Exposed so a caller (and the test suite) can reach the live state the
+    # A2A routes share.
+    globals()["a2a_state"] = a2a_state
 
     if settings.server_transport == TransportMode.STDIO:
         logger.info("Transport: stdio (default)")

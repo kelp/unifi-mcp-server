@@ -1,11 +1,11 @@
 # UniFi MCP Server Development Plan
 
-**Document Version:** 2026-10-24
-**Source Plan:** `~/INTEGRATION/Unifi-Evolution.md`
-**Repository Baseline:** 343 MCP tools registered in local mode across 60 tool modules; 3,152 unit tests passing; 93% line coverage
-**API Spec Baseline** (audited 2026-09-26): UniFi Network **v10.6.106**, UniFi Protect **v7.3.68**, Site Manager v1.0.0; newly published: Mobility v1.0.0, InnerSpace v1.3.23, Carrier Fabric v1.0.0 (artifacts in `scripts/`)
+**Document Version:** 2026-11-30 release 0.13.0 (revision basis `main` at `b423e28`; prior revision 2026-11-25 release 0.12.0; prior reconciliation 2026-11-08 `311fce7714bbda5d77b581a381c4e19feacdeb8a`; `pyproject.toml` 0.13.0)
+**Historical Source Plan:** `~/INTEGRATION/Unifi-Evolution.md` (not present on this host at reconciliation; see `SPEC.md` and `docs/COMPETITOR_GAP_RECONCILIATION.md` for usable evidence)
+**Historical Repository Baseline:** 343 MCP tools / 60 modules / 3,152 passing tests / 93% coverage were earlier receipts, NOT a current run or current count; use the live registry and fresh checks below.
+**API Spec Baseline** (audited 2026-09-26, re-audited 2026-10-27, Protect pin refreshed 2026-11-16): UniFi Network **v11.0.97** (endpoint-stable since v10.6.106/v10.3.55), UniFi Protect **v7.4.96** (snapshot `scripts/protect-api-spec-v7.4.96.json`; v7.3.68/v7.3.70 retained for diffs), Site Manager v1.0.0; newly published (2026-09-26, unchanged on re-audit): Mobility v1.0.0, InnerSpace v1.3.23, Carrier Fabric v1.0.0 (artifacts in `scripts/`)
 **Release Target Baseline** (audited 2026-10-22, §2.4): UniFi Network **v11.0.83** (requires UniFi OS **6.0.10+**) and UniFi OS **6** — compatible per released documentation, with two platform-level breaks and four items still pending live-controller verification
-**Current Phase:** Phase 4 (Phases 0–3 complete; Phase 5 partially started; API-spec alignment wave in progress) · Phase 8 planned (Network 11 / UniFi OS 6 compatibility, §4 Phase 8)
+**Current Phase:** Phase 8 in progress (Phases 0–7 complete; Phase 8's hardware-independent deliverables — the compatibility doc, USG-gating detection, N1's and N3's doc halves — landed 2026-10-27; N3's tool-output half landed 2026-10-29 with the `statistics_note` caveat, and the 10.6.109 live baselines for checklist steps 1–4 plus an early N1 answer were captured 2026-10-29 — `.analysis-reports/live-controller-10.6-baseline-2026-10-29/report.md`; the Network 11 "after" halves, step 5's UI capture, and N5's field name remain open)
 
 ---
 
@@ -15,10 +15,10 @@ This plan defines the path from the current UniFi Network-centric server to a pr
 
 The roadmap preserves the current Network and Site Manager baseline while adding the following strategic capabilities:
 
-- native Protect API coverage — v6-era surface complete; **v7.3.68 expansion outstanding** (39 new operations, §2.3)
-- API-spec alignment: codebase and docs pinned to current official specs (Network v10.6.106, Protect v7.3.68) with a repeatable diff/audit workflow
-- UniFi Network 11 / UniFi OS 6 compatibility — **planned, not yet started** (Phase 8, §4): compatible per released documentation, with two platform-level breaks (USG gateways, the standalone Network Application Server) and four items that still need a live-controller test before "full support" can be claimed
-- Access API expansion — **blocked** (no official spec published as of 2026-09-26)
+- native Protect API coverage — complete through v7.3.68/v7.3.70 (v6-era surface plus the 39-operation v7 expansion, §2.3, §4.5a); write paths await hardware verification
+- API-spec alignment: codebase and docs pinned to current official specs (Network v11.0.97, Protect v7.3.70) with a repeatable diff/audit workflow, re-run quarterly (§2.3)
+- UniFi Network 11 / UniFi OS 6 compatibility — **in progress** (Phase 8, §4): compatible per released documentation; USG-gating detection, the compatibility doc, and the N1/N3 doc-only halves landed 2026-10-27; two platform-level breaks (USG gateways, the standalone Network Application Server) and four items still need a live-controller test before "full support" can be claimed
+- Access API expansion — **blocked** (no official spec published as of 2026-10-27)
 - multi-controller / multi-site orchestration
 - dry-run / change-safe execution
 - tool-level RBAC
@@ -116,26 +116,32 @@ Describe how to execute the plan without losing sight of the current production 
 
 - Traffic flow historical trends and streaming are not feasible under the current v2 cap and remain documented as unsupported.
 - Traffic Route writes are not available until the v2 write path is verified on real hardware.
-- Access API is not yet implemented. **Blocked upstream**: no official Access spec exists as of 2026-09-26 (`developer.ui.com/access/` returns 404; the API does not appear in the developer portal index).
+- Access API is not yet implemented. **Blocked upstream**: no official Access spec exists as of 2026-10-27 (`developer.ui.com/access/` returns 404; the API does not appear in the developer portal index).
 - Multi-controller orchestration: fleet Phases 0–5 shipped; discovering the consoles behind a cloud account is deferred until per-console routing exists (`docs/FLEET_SCALING_PLAN.md` Phase 4b).
-- The Redis webhook event bus is not yet implemented (runbook only). The webhook receiver is served at `POST /webhooks/unifi` on network transports when `WEBHOOK_SECRET` is set.
-- Tool profiles exist for network, devices, security, system, minimal, and protect; access, talk, and drive profiles are pending.
-- **UniFi Network 11 / UniFi OS 6 support is not yet claimed.** Per the 2026-10-22 audit (§2.4) the server is compatible with Network 11.0.83 per released documentation, but two platform-level deployment targets are removed (USG gateways, the standalone Network Application Server) and four items still need a live-controller test before full support can be claimed. Phase 8 (§4) carries the work; the honest current claim is "compatible per released documentation, with four items pending live verification".
+- The Redis webhook event bus is implemented: verified webhook deliveries on `POST /webhooks/unifi` are published to `unifi:webhooks:v1:events` after local handlers run, with origin deduplication and graceful Redis outage handling (`src/fleet/bus.py`, `src/webhooks/receiver.py`, `WEBHOOK_SETUP.md`).
+- Tool profiles exist for network, devices, security, system, minimal, and protect; access, talk, and drive profiles remain blocked — no published spec exists for any of them as of 2026-10-27 (`developer.ui.com/access|talk|drive/` all 404).
+- **UniFi Network 11 / UniFi OS 6 support is not yet claimed.** Per the 2026-10-22 audit (§2.4) the server is compatible with Network 11.0.83 per released documentation. USG-gated controllers are now flagged automatically in `fleet_health` (landed 2026-10-27); the standalone-Network-Application-Server break has no API signal to auto-detect and needs operator labelling instead. Four items still need a live-controller test before full support can be claimed. Phase 8 (§4) carries the remaining work; the honest current claim is "compatible per released documentation, with four items pending live verification".
 
-### 2.3 API specification baseline (audited 2026-09-26)
+### 2.3 API specification baseline (audited 2026-09-26, re-audited 2026-10-27)
 
-Official UniFi API specs are published at `developer.ui.com/{service}/{version}/` as human-readable pages plus machine-readable artifacts: `openapi.json`, `llms.txt`, and Postman collections. Canonical spec snapshots for this audit are committed under `scripts/` (`scraped-api-spec-v10.6.106.json`, `protect-api-spec-v7.3.68.json`, `mobility-api-spec-v1.0.0.json`, `innerspace-api-spec-v1.3.23.json`, `carrier-fabric-api-spec-v1.0.0.json`). Note: only the *current* version of each spec is hosted; older versions are not retrievable, so version-to-version spec diffs require keeping prior snapshots.
+Official UniFi API specs are published at `developer.ui.com/{service}/{version}/` as human-readable pages plus machine-readable artifacts: `openapi.json`, `llms.txt`, and Postman collections. Canonical spec snapshots for this audit are committed under `scripts/` (`scraped-api-spec-v10.6.106.json`, `scraped-api-spec-v11.0.97.json`, `protect-api-spec-v7.3.68.json`, `protect-api-spec-v7.3.70.json`, `mobility-api-spec-v1.0.0.json`, `innerspace-api-spec-v1.3.23.json`, `carrier-fabric-api-spec-v1.0.0.json`). Note: only the *current* version of each spec is hosted; older versions are not retrievable, so version-to-version spec diffs require keeping prior snapshots. One pitfall hit during the 2026-10-27 re-audit: `developer.ui.com/{service}/{old-version}/openapi.json` can 404 while a *different*, also-stale version string still resolves and silently serves non-current content (`info.version` reported `0.0.0` either way for Protect) — always probe a few patch versions above the last-known-good one and cross-check against the service's own blog/changelog before trusting a single fetch as "current".
 
-Findings from the Network v10.6.106 / Protect v7.3.68 audit:
+Findings from the Network v10.6.106 / Protect v7.3.68 audit (2026-09-26):
 
 - **Network Integration API is endpoint-stable**: 73 operations across 44 paths — unchanged in count since v10.3.55, and every spec path is already covered by `docs/UNIFI_API.md`. No new implementation work; the doc needs a version bump (10.3.55 → 10.6.106 header, version history) and cleanup of embedded v10.1.68 artifacts (example blobs ~lines 2697/2845, reference links ~line 3793).
 - **Protect shipped a major version (v6.2.83 → v7.3.68)**: 74 operations across 55 paths, of which **39 operations are absent from the docs and implementation**. New surface: arm profiles with alarm enable/disable (7 ops), sirens (6), speakers (4), fobs (3), relays (4), bridges (3), link stations (3), alarm hubs (4), Protect users (2), UniFi Identity/ULP users (2), POS transaction ingestion (1).
 - **Three entirely new APIs are now published** and unknown to the codebase: **Mobility v1.0.0** (8 ops: device configuration, workspaces, devices, clients), **InnerSpace v1.3.23** (6 ops via Cloud Connector proxy for indoor-location/analytics), **Carrier Fabric v1.0.0** (11 ops: subscribers, service state, service plans).
 - **Scraper tooling**: `scripts/update-api-docs.js` pins were bumped to Network v10.6.106 / Protect v7.3.68 (Site Manager v1.0.0 unchanged). The puppeteer-based scrapers (`scrape-api-docs.js` authenticates to the UniFi portal; `update-api-docs.js` appends "new endpoint" sections) are legacy — the direct-download `openapi.json` artifacts above are the modern path and should replace them (Phase 4 item).
 
+Findings from the Network v11.0.97 / Protect v7.3.70 re-audit (2026-10-27, routine quarterly spec-drift check per the guardrail below):
+
+- **Network Integration API remains endpoint-stable**: still 73 operations across 44 paths, zero added/removed. Two optional fields appeared: `reportFlowEnabled` (boolean, defaults `true`) on the `/v1/sites/{siteId}/firewall/policies` create/read/patch schemas, and a new `DISABLED` enum value on the read-only `Wireless radio overview` schema's `txPowerMode` field. **Neither is implementable right now without a live controller**: this server's firewall-policy CRUD (`src/tools/firewall_policies.py`) and AP radio configuration (`src/tools/device_control.py`'s `set_ap_radio_channel`) deliberately call the v2 local API and the legacy `rest/device` endpoint respectively, not the public Integration API paths these two fields belong to — so the Integration API's own schema addition doesn't confirm the v2/legacy endpoints accept or return the same field. Recorded as a documented, deferred capability (see §2.2) rather than coded blind. `docs/UNIFI_API.md` bumped to v11.0.97 header/version-history; `scripts/update-api-docs.js` pins bumped to match.
+- **Protect unchanged**: v7.3.70 vs the pinned v7.3.68 snapshot — same 74 operations, 55 paths, 302 schemas, zero property-level diffs. No doc or pin changes needed beyond recording the reconfirmation.
+- No new top-level API products appeared (Mobility/InnerSpace/Carrier Fabric unchanged; `developer.ui.com/access/`, `/talk/`, `/drive/` still all 404 — Access/Talk/Drive profiles in §2.2 remain blocked on an upstream spec that does not exist yet).
+
 ### 2.4 UniFi Network 11 / UniFi OS 6 compatibility baseline (audited 2026-10-22)
 
-Source: `~/inbox/unifi-network-11-compatibility-audit.pdf` — "UniFi Network 11 Compatibility Audit", 2026-10-22, covering this repository at commit `b4f4f1dd89f23ea6d9229e6f94cf1ae494556405` (2026-10-19) against UniFi Network **11.0.83** (requires UniFi OS **6.0.10+**) and UniFi OS **6**.
+Source: `~/inbox/unifi-network-11-compatibility-audit.pdf` — "UniFi Network 11 Compatibility Audit", 2026-10-22, covering this repository at commit `b4f4f1dd89f23ea6d9229e6f94cf1ae494556405` (2026-10-19) against UniFi Network **11.0.83** (requires UniFi OS **6.0.10+**) and UniFi OS **6**. The 2026-10-27 Integration API re-audit above (§2.3) found the live surface has advanced to Network 11.0.97 with the API itself endpoint-stable since 10.6.106/11.0.83 (no added/removed operations) — nothing in this compatibility assessment is invalidated by that point-release drift, but the four live-controller-verification items below remain exactly as unverified as before; a version bump alone does not close them.
 
 The audited commit is an ancestor of the current `main`, and `git diff b4f4f1d..HEAD -- src/` is empty: no server code has changed since the audit, so every per-call verdict below still describes the code as it stands. The audit's own repository snapshot is partially stale in ways that do not affect its verdicts — see "Audit caveats" at the end of this section.
 
@@ -153,14 +159,14 @@ The audited commit is an ancestor of the current `main`, and `git diff b4f4f1d..
 
 | Break | Affected in this repo | Nature |
 |---|---|---|
-| USG gateway support removed (10.6 is the last USG release) | Every device, client and stat call for a USG-gated site | The site has no Network 11 target at all. Surfaced as fleet-health state in Phase 8 (§4 Phase 8, Fix 6). |
-| Standalone Network Application Server removed | `local` mode against a classic server | Replacement is UniFi OS Server, which keeps the `/proxy/network/...` paths the server already uses. A deployment action, not a code change. |
+| USG gateway support removed (10.6 is the last USG release) | Every device, client and stat call for a USG-gated site | The site has no Network 11 target at all. **Landed 2026-10-27**: surfaced as `platform_compat.network_11_capable: false` on `fleet_health` for any controller with a USG in its device inventory (Fix 6 / N6 — `src/fleet/fleet_tools.py`). |
+| Standalone Network Application Server removed | `local` mode against a classic server | Replacement is UniFi OS Server, which keeps the `/proxy/network/...` paths the server already uses. A deployment action, not a code change. **Not auto-detectable**: the Integration API's `/v1/info` has no host-type field, so this one break cannot be flagged automatically — operators label the controller instead (`docs/NETWORK_11_COMPATIBILITY.md`). |
 
 **The four "needs live controller test" items.** That status is not a confirmed break — it means the point cannot be settled from released material. These are the real risks, and none of them is an endpoint break:
 
 | # | Item | Surface in this repo |
 |---|---|---|
-| 1 | Legacy firewall rules (`rest/firewallrule`) after the forced Zone-Based Firewall migration — every site is auto-migrated and legacy rules become zone policies | `src/tools/firewall.py` |
+| N1 | Legacy firewall rules (`rest/firewallrule`) after the forced Zone-Based Firewall migration — every site is auto-migrated and legacy rules become zone policies | `src/tools/firewall.py`. **Doc half landed 2026-10-27**: tool docstrings and README now steer callers to `firewall_policies.py` on a migrated site; whether the legacy write itself still takes effect remains unverified. |
 | 2 | Legacy firewall groups (`rest/firewallgroup`), same migration exposure | `src/tools/firewall_groups.py`, against the v2 policy tools in `src/tools/firewall_policies.py` |
 | 3 | Site-UID stability across the upgrade (a single unverified community report, 2026-10-13 — not in any Ubiquiti material) | `src/api/client.py` (`resolve_site_id`, `_site_id_cache`, `_site_uuid_to_name` / `_site_name_to_uuid`), `src/api/pool.py` (`AuthState`), fleet site records in `src/fleet/db/models.py` and `src/worker/jobs.py` |
 | 4 | v2 `traffic-flows` continuity — Live Flows is built on the new telemetry engine and the endpoint's continuity is undocumented | `src/tools/traffic_flows.py` (50-flow cap, `POST /proxy/network/v2/api/site/{site}/traffic-flows`) |
@@ -188,8 +194,8 @@ The audited commit is an ancestor of the current `main`, and `git diff b4f4f1d..
 
 | ID | Gap | Priority | Outcome |
 |---|---|---:|---|
-| G1 | Protect API | Highest | v6 surface native (cameras, NVR, viewers, events); **v7.3.68 expansion outstanding — 39 ops unmapped** |
-| G2 | Access API | Highest | Doors, credentials, visitors, and policy support — **blocked: no official spec published as of 2026-09-26** |
+| G1 | Protect API | Highest | v6 surface native (cameras, NVR, viewers, events); **v7.3.68 expansion complete** (39 ops, §4.5a) |
+| G2 | Access API | Highest | Doors, credentials, visitors, and policy support — **blocked: no official spec published as of 2026-10-27** |
 | G3 | Multi-controller orchestration | Highest | Single-server fleet operations across controllers |
 | G4 | Protect v7 expansion | High | Arm profiles/alarm control, sirens, speakers, fobs, relays, bridges, link stations, alarm hubs, users, POS ingestion |
 | G5 | Mobility API | Medium | Workspace/device/client config for UniFi Mobility |
@@ -219,12 +225,12 @@ N1–N4 correspond to the audit's own Fixes 1–4. Note that the two cuts differ
 
 | ID | Gap | Priority | Outcome | Audit status |
 |---|---|---:|---|---|
-| N1 | Legacy firewall behaviour after the forced Zone-Based Firewall migration | P0 | Verify `rest/firewallrule` / `rest/firewallgroup` read and write on a migrated site; steer users to the v2 policy tools in tool descriptions and the README if the legacy path errors, no-ops or lands somewhere unexpected | Needs live test |
+| N1 | Legacy firewall behaviour after the forced Zone-Based Firewall migration | P0 | Verify `rest/firewallrule` / `rest/firewallgroup` read and write on a migrated site; steer users to the v2 policy tools in tool descriptions and the README if the legacy path errors, no-ops or lands somewhere unexpected | Needs live test (tool-description steering landed 2026-10-27) |
 | N2 | Site-UID stability across the upgrade | P0 | Compare `GET /integration/v1/sites` UUIDs before and after the upgrade against `UniFiClient.resolve_site_id`, the `_site_id_cache`, `_site_uuid_to_name` / `_site_name_to_uuid` maps and the fleet registry's site records; add cache invalidation and re-resolution on version change if UIDs do move | Needs live test (unverified community report) |
 | N3 | Statistics tools against the new statistics engine | P1 | Confirm the payload shapes of `stat/report/*`, `stat/sitedpi` and `stat/stadpi` on 11.0.83 and fix parsers if fields drifted; surface the "history was reset by the upgrade" caveat in the stats tool output and the docs so empty history is not misread as an outage | Changed |
 | N4 | v2 `traffic-flows` continuity | P1 | Confirm the endpoint still returns flow records on 11.0.83 and re-check the documented 50-flow drop behaviour against a 10.6 capture | Needs live test |
 | N5 | External (URL-sourced) Network Lists | P2 | Model the URL-source property on the Integration API `traffic-matching-lists` payloads (`src/tools/traffic_matching_lists.py`, `src/models/traffic_matching_list.py`) once the field name is confirmed on a live controller or in the in-app Integrations documentation | Changed |
-| N6 | Non-upgradable fleet members are invisible until a call fails | P2 | Mark USG-gated sites and hosts still on the classic Network Application Server as "cannot run Network 11 — stays on 10.6 / migrate to UniFi OS Server" in fleet health output and the README compatibility notes, instead of surfacing per-call errors | Breaks (platform) |
+| N6 | Non-upgradable fleet members are invisible until a call fails | P2 | Mark USG-gated sites and hosts still on the classic Network Application Server as "cannot run Network 11 — stays on 10.6 / migrate to UniFi OS Server" in fleet health output and the README compatibility notes, instead of surfacing per-call errors | USG half landed 2026-10-27 (`fleet_health` `platform_compat` field); classic-server half not auto-detectable (no API signal) — documented as an operator-labelling workaround instead |
 | N7 | Live Flows parity | P3 | Discovery on a live 11.0.83 controller: confirm `traffic-flows` continuity, look for a streaming or terminate endpoint (a browser dev-tools capture of the Live Flows UI is the practical route), then add `get_live_flows` and, only if an endpoint exists, `terminate_flow`. Keep the existing block-source / destination-IP rule creation as the fallback enforcement action | Partial (no public API) |
 | N8 | WiFi WAN (WiFi Uplink / WISP) configuration | P3 | Discovery on Wi-Fi 7 hardware (UDR7, UDR-5G-Max, Express 7, UCG-Industrial): extend the WAN tools with the uplink fields and read the uplink link state. Upstream Wi-Fi credentials are secrets and must follow the existing secret-handling patterns — never logged or echoed | Partial (reads only) |
 | N9 | Matter and Thread visibility | P3 | Run the Small discovery spike first (the version-local Integrations API documentation under Settings, plus a capture of the Topology / Matter UI's network calls). If a surface exists, add a Matter resource family and merge Thread nodes into `src/tools/topology.py`; if not, record it as a documented Gap and re-check each release. Matter pairing codes are credentials | Gap (no documented API) |
@@ -305,11 +311,12 @@ Items the audit explicitly leaves alone, recorded here so they are not re-litiga
 
 - Multi-controller / multi-site orchestration — done (fleet Phases 0–5, `docs/FLEET_SCALING_PLAN.md`; cloud-account discovery deferred)
 - Dry-run / change-safe mode — partial
-- Tool-level RBAC via roles and API tokens — partial (transport-level bearer auth only); design in `docs/FLEET_SCALING_PLAN.md` §3.6, Phases 1 and 2b
+- Tool-level RBAC via roles and API tokens — done for static tokens (`<role>:<token>` on `MCP_AUTH_TOKEN`: `viewer`/`operator`/`admin`/`fleet-admin`, enforced on every tool call and the A2A path) and for fleet-issued tokens (`docs/FLEET_SCALING_PLAN.md` §3.6, Phases 1 and 2b); open: no self-service token management UI beyond the fleet CLI
 - Append-only audit log — done (payload encryption, hash chain, Postgres store, SIEM export and anchors, retention for Postgres and JSONL); design in `docs/FLEET_SCALING_PLAN.md` §3.7, Phases 1, 2b and 5
-- Prometheus metrics endpoint — open (runbook only)
+- Prometheus metrics endpoint — done (`GET /metrics`, opt-in via `UNIFI_METRICS_ENABLED`, bearer-gated on network transports; see `src/utils/metrics.py`, `src/main.py:register_metrics_route`)
 - A2A agent card and manifest — done
-- Webhook event bus with Redis pub/sub — partial (receiver only)
+- Webhook event bus with Redis pub/sub — done (Phase 5.5: `unifi:webhooks:v1:events`, origin deduplication, background publish off the HTTP acknowledgement path)
+- **Mixed cloud + local-gateway tool exposure — done (Phase 5.6: `UNIFI_MIXED_MODE` registers the cloud and local modules together)**
 - Tool exposure profiles for network, protect, access, talk, drive, and read-only sessions — partial (read-only and protect done)
 - Access API implementation — open
 
@@ -320,6 +327,42 @@ Items the audit explicitly leaves alone, recorded here so they are not re-litiga
 - Metrics and logs are first-class operational outputs
 - Named tool profiles keep per-session context bounded
 - Access domain coverage is documented and implemented
+
+---
+
+### Phase 5.6: Mixed cloud + local-gateway deployments (new)
+
+**Goal:** let one server serve the cloud API and one or more local gateways at the same time, and document how that is configured. Today the capability is half-present and undocumented, so an operator cannot tell from the docs whether it works.
+
+#### What already exists
+
+- **Many controllers of mixed kinds, routed per call.** With `DATABASE_URL`, `PostgresRegistry` holds any number of `ControllerProfile` rows, each with its own `api_type` (`local`, `cloud-ea`, `cloud-v1`), `local_host`, `local_port`, `local_verify_ssl`, `default_site` and labels. `register_controller` adds them, every controller-bound tool takes `controller=<name>`, and `select_controller` sets a session default (`src/fleet/registry.py`, `src/fleet/router.py`, fleet Phase 1–2a).
+- **Per-controller API keys in the database.** Each key is stored in the `credentials` table as a Fernet ciphertext with a `key_fingerprint`, encrypted with `UNIFI_FLEET_CREDENTIAL_KEY`; `register_cloud_account` shares one cloud key across cloud controllers, and `rotate_fleet_credentials` re-encrypts every stored key under a new one (`src/fleet/credentials.py`, `src/fleet/db/models.py`). **No work needed here** — fleet mode already keeps keys in Postgres, not in the environment.
+
+#### The gap
+
+Tool **modules** are selected once, at import, from the single base `UNIFI_API_TYPE` (`src/main.py`):
+
+- base `cloud-ea`/`cloud-v1` registers only `_CLOUD_TOOL_MODULES` (7 modules);
+- base `local` registers `_CLOUD_TOOL_MODULES` + `_LOCAL_TOOL_MODULES` (60 modules).
+
+So a fleet whose base is a cloud type can *route* to a registered local gateway, but roughly 53 local-only modules (firewall zones and policies, MAC tags, switching, QoS, RADIUS, Protect, topology, …) were never registered on the server, and are therefore unreachable on that gateway. The only workaround is to set the base `UNIFI_API_TYPE=local`, which also forces a base `UNIFI_LOCAL_HOST`, misrepresents a cloud-first deployment as local-only, and is documented nowhere.
+
+#### Deliverables
+
+- `UNIFI_MIXED_MODE` (bool, default `false`): register the union of the cloud and local tool modules regardless of the base `UNIFI_API_TYPE`, for a deployment that has both kinds of controller. Profile filtering (`UNIFI_PROFILE`) still applies to the union.
+- Mixed mode does not require a base `UNIFI_LOCAL_HOST`: the local gateways come from the registry, and the base settings stay cloud-shaped.
+- Mixed mode widens the **tool** surface only. MCP resources take no `controller` argument and are built from the process-wide settings, so they remain gated on the base `UNIFI_API_TYPE`; exposing them on a cloud base would advertise a surface that cannot reach a gateway (`get_traffic_flows` raises `NotImplementedError` outright).
+- A startup log line naming the mode and the module count, so the exposed surface is visible in the log rather than inferred.
+- An `API.md` section — "Connecting to the cloud API and local gateways together" — setting out the three supported topologies (single controller from the environment; several controllers from Postgres; mixed cloud + local with `UNIFI_MIXED_MODE`), where each controller's API key lives in each, and the two standing limitations (MCP resources always read the default controller; a tool module absent from the registered set cannot be reached on any controller).
+- Settings-table and `.env.example` entries (both are enforced by `tests/unit/config/test_config.py`).
+- Tests: the union is registered in mixed mode with a cloud base; a cloud base without mixed mode still registers only the cloud modules; mixed mode needs no base `local_host`; profile filtering still narrows the union.
+
+#### Exit criteria
+
+- One server reaches cloud-only tools on a cloud controller and local-only tools on a registered local gateway, in the same process, without setting the base type to `local`.
+- The three topologies, and the API-key storage in each, are documented in `API.md`.
+- No change in behaviour when `UNIFI_MIXED_MODE` is unset.
 
 ---
 
@@ -386,13 +429,13 @@ Items the audit explicitly leaves alone, recorded here so they are not re-litiga
 
 ---
 
-### Phase 7: Deployment automation (done; a molecule test for the playbook is open)
+### Phase 7: Deployment automation (done)
 
 **Goal:** install the server and its fleet stack (Redis, Postgres) repeatably, from a single host to a cluster, without hand-editing compose files. Today the only paths are `docker-compose.yml` (server only), `docker-compose.fleet.yml` (server, Redis, Postgres on one host) and `docker-compose.fleet-scale.yml` (replicas and workers on one host).
 
 #### 7.1 Ansible playbook (Docker hosts)
 
-**Status: done** (`deploy/ansible/`, `deploy/ansible/README.md`). Redis and Postgres run as single containers; for high availability the inventory points at managed endpoints (`unifi_mcp_redis_url`, `unifi_mcp_database_url`) instead of running Sentinel or Patroni itself. The replicas serve plain HTTP on loopback or the private network, with TLS at nginx. A new unauthenticated `GET /healthz` backs the container health check and the load balancer. CI runs `--syntax-check`; a converge-and-idempotence test (molecule or equivalent) is still open.
+**Status: done** (`deploy/ansible/`, `deploy/ansible/README.md`). Redis and Postgres run as single containers; for high availability the inventory points at managed endpoints (`unifi_mcp_redis_url`, `unifi_mcp_database_url`) instead of running Sentinel or Patroni itself. The replicas serve plain HTTP on loopback or the private network, with TLS at nginx. A new unauthenticated `GET /healthz` backs the container health check and the load balancer. CI runs `--syntax-check`, `ansible-lint`, and a molecule converge-and-idempotence test against the single-host layout (`deploy/ansible/molecule/default/`): installs Docker, builds the image from the checkout under test, brings up Postgres, Redis, the server, its worker and nginx, waits for every replica to report healthy, converges a second time expecting zero changes, then verifies health, container state and the nginx listener. Testing that converge surfaced and fixed a real race in the `postgres` role: the official Postgres image's first-run temporary server can answer one `pg_isready` moments before it restarts into its real server, so the "Apply the owner password" step now retries instead of trusting a single check.
 
 - A role-based playbook (`deploy/ansible/`) that installs Docker, then the server, Redis and Postgres as containers, driven by an inventory:
   - **Single server:** everything on one host, equivalent to `docker-compose.fleet.yml`.
@@ -401,7 +444,7 @@ Items the audit explicitly leaves alone, recorded here so they are not re-litiga
 - Secrets (`UNIFI_API_KEY`, `MCP_AUTH_TOKEN`, `UNIFI_AUDIT_CHAIN_KEY`, `UNIFI_AUDIT_LOG_KEY`, `UNIFI_FLEET_CREDENTIAL_KEY`, database passwords) from Ansible Vault or an external lookup, never written into the repository or templates in clear.
 - Runs `python -m src.fleet.cli migrate` once (as `MIGRATION_DATABASE_URL`) and creates the least-privilege runtime role from SECURITY.md.
 - Safe defaults carried over: TLS on network transports, bearer auth on, `UNIFI_AUDIT_FAIL_CLOSED=true`, audit log and SIEM buffer on a persistent volume with 0700 permissions.
-- Idempotent (a second run changes nothing), with `--check` support, and a molecule (or equivalent) test in CI.
+- Idempotent (a second run changes nothing, proved by `deploy/ansible/molecule/default/` in CI), with `--check` support.
 
 #### 7.2 Kubernetes option (Helm chart)
 
@@ -442,13 +485,13 @@ This phase is deliberately split. The **verification** work (N1–N4) needs hard
 
 #### Deliverables
 
-- `docs/NETWORK_11_COMPATIBILITY.md` — a compatibility matrix for the published docs: Network 11.0.83 / UniFi OS 6 per surface, the two platform breaks, the four live-test items with their current status, and the "compatible per released documentation, with four items pending live verification" claim wording. Not a claim of full support until the checklist in §4 Phase 8, "Live-controller test checklist" has been run
-- N6 — fleet health output and README compatibility notes marking USG-gated sites and classic-Network-Application-Server hosts as unable to run Network 11, in place of per-call errors
-- N3 — the statistics-reset caveat in the stats tool output (`src/tools/dpi.py`, `src/tools/diagnostics.py`) and in the docs
+- `docs/NETWORK_11_COMPATIBILITY.md` — a compatibility matrix for the published docs: Network 11.0.83 / UniFi OS 6 per surface, the two platform breaks, the four live-test items with their current status, and the "compatible per released documentation, with four items pending live verification" claim wording. Not a claim of full support until the checklist in §4 Phase 8, "Live-controller test checklist" has been run — **done 2026-10-27**
+- N6 — fleet health output and README compatibility notes marking USG-gated sites and classic-Network-Application-Server hosts as unable to run Network 11, in place of per-call errors — **USG half done 2026-10-27** (`fleet_health`'s `platform_compat` field, `src/fleet/fleet_tools.py`); the classic-server half is not auto-detectable — no API signal distinguishes it, so operators label those controllers instead (documented in the new compatibility doc)
+- N3 — the statistics-reset caveat in the stats tool output (`src/tools/dpi.py`, `src/tools/diagnostics.py`) and in the docs — **docs half done 2026-10-27** (`docs/NETWORK_11_COMPATIBILITY.md`); **tool-output half done 2026-10-29**: `statistics_note` rides every empty response from `get_historical_stats`, `get_speed_test_history`, `get_dpi_statistics`, `list_top_applications` and `get_client_dpi` (shared text `src/utils/helpers.py:STATISTICS_RESET_NOTE`; the three bare-list returns became `{"samples"|"results"|"applications": [...]}` dicts — breaking for list consumers, see CHANGELOG)
 - N5 — the URL-source property on the External Network List payloads (`src/models/traffic_matching_list.py`, `src/tools/traffic_matching_lists.py`), after the field name is confirmed
-- N1 — a redirect in the legacy firewall tool descriptions and the README toward the v2 policy tools (`src/tools/firewall_policies.py`), plus a deprecation note if the legacy path is confirmed broken on a migrated site
+- N1 — a redirect in the legacy firewall tool descriptions and the README toward the v2 policy tools (`src/tools/firewall_policies.py`), plus a deprecation note if the legacy path is confirmed broken on a migrated site — **doc half done 2026-10-27** (`src/tools/firewall.py` docstrings, `README.md` compatibility note); **first live evidence 2026-10-29** on an already-ZBF-migrated 10.6.109 site: legacy rule writes are 400-rejected across all probed `rule_index` bands (loud failure, never a silent no-op) while `rest/firewallgroup` mutations work — the deprecation note itself stays gated on the Network 11 confirmation
 - N2 — cache invalidation and site re-resolution on a detected version change (`src/api/client.py`, `src/api/pool.py`), if and only if the live test confirms UIDs move
-- A live-controller test report, filed under `.analysis-reports/`, recording the observed responses for each of the five checklist steps
+- A live-controller test report, filed under `.analysis-reports/`, recording the observed responses for each of the five checklist steps — **baseline half done 2026-10-29** (`live-controller-10.6-baseline-2026-10-29/report.md`: steps 1–4 10.6 baselines + early N1 answer + step 5 blocked on console-UI credentials; the Network 11 "after" halves remain)
 
 #### Scope
 
@@ -507,16 +550,59 @@ Step 5 is the only route to the Live Flows terminate endpoint: Ubiquiti document
 
 ---
 
+## 4.9 Phase 8 addendum: eight-category competitor-gap slices (2026-11-08)
+
+Revision basis `311fce7714bbda5d77b581a381c4e19feacdeb8a`. This extends Phase 8 rather than replacing N1–N11 or Phase 5's Access, profile and security work. `SPEC.md` §8 gives stable CG-1–CG-8 requirements; `docs/COMPETITOR_GAP_RECONCILIATION.md` records the PDF conflict and dated source URLs. The PDF's eight dashboard categories stay eight even though capture, UPS and SD-WAN have separate subtasks. Earlier test/tool totals above are historical receipts, not fresh verification.
+
+Common execution contract: implementation owner = a branch-isolated developer; independent reviewer = a different authorized reviewer profile or human, never the implementer; operations owner = Noesis Praxis for evidence and handoff. Each local slice may edit only its listed paths and tests, with no remote writes. Budget ceiling for this task: local tests/edits only, no paid delegation, provisioning, live-controller calls, hardware discovery or consequential spending. If a budget is needed for later paid work, ask Elvis first. Before any capture, export activation, UPS operation, routing change, migration or external write, propose target, revision, exact action, data scope, impact, rollback and evidence destination for target-bound approval. Review and live verification are independent gates.
+
+| Order / slice (issue) | Inputs and output / bounded write scope | Permissions, dependencies, acceptance evidence and escalation |
+|---|---|---|
+| 1. CG-8 SD-WAN reads audit/repair ([#292](https://github.com/enuno/unifi-mcp-server/issues/292)) | Official Site Manager v1.0.0 OpenAPI and `src/api/site_manager_client.py`, `src/models/site_manager.py`, `src/tools/site_manager.py`, focused tests, API/endpoint docs and skills. Output: correct complete URL, preserved nullable/unknown fields, distinct errors and registration checks. | Local read-only test fixture is permitted. First red then green, focused/full checks, independent review, *then* approved feature-enabled cloud account for live interoperability. Escalate public tool-contract change and authentication anomalies; do not claim a live pass from mocks. |
+| 2. CG-8 policy visibility then authoring discovery (#292) | Inputs: sanctioned detail/status examples and versioned schema; output: a field map for destination routes, performance steering, hubs, WAN priority, loss/latency/jitter. Code only if fields unambiguously map to typed policy read capability; otherwise discovery notes only. | Depends on slice 1 and sanitized evidence. No mutation in this task; no local Traffic Route write reintroduction. Escalate ambiguous policy semantics or new API key scope for separate design/security review. |
+| 3. CG-6 AP radio and CG-1 console capture discovery ([#293](https://github.com/enuno/unifi-mcp-server/issues/293)) | Inputs: approved device/controller versions, UI flow and sanitized request metadata; output: `docs/COMPETITOR_GAP_RECONCILIATION.md` capture discovery contract. Tool/test writes only after exact endpoint, lifecycle and risk evidence. | No live capture, HAR/PCAP movement or controller calls now. Require separate privacy/target/artifact approval before capture; stop on unknown async lifecycle or missing limits. |
+| 4. CG-1 NetFlow/sFlow/IPFIX discovery (#293) | Inputs: gateway/switch firmware, protocol, collector and exporter requirements; output: separate flow-export evidence. | No activation without approved collector, data scope, rate and rollback. Do not use Insights Flows/port mirror as proof. |
+| 5. CG-7 UPS discovery then any verified safe read (#293) | Inputs: UPS model/firmware and response; output: separate inventory, battery/health, test/schedule and unit cycle/off contracts. Code/tests/docs only for a proven surface. | No power mutation in this task. Self-test/schedule needs target-bound approval; cycle/off additionally needs destructive-tier review, recovery and dry-run/audit evidence. |
+| 6. CG-2 standalone assessment (#293 adjacent) | Inputs: classic-server X-API-KEY/version/path-family evidence and `docs/NETWORK_11_COMPATIBILITY.md`; output: truthful config/metadata and migration guidance. Early documentation-only work may proceed in parallel with slice 1. Any code scoped to Settings/fleet capability reporting and tests, not auth changes by default. | Unknown host type remains unknown. 401/403 are not absence; TLS/redirect failure is explicit. No automatic path stripping, password fallback, migration or upgrade. Any new auth scheme needs separate design/security approval. Network 11 N1–N4 remain open. |
+| 7. CG-3 Matter, CG-4 Thread, CG-5 Time Machine watch (#293) | Inputs: quarterly Network/spec drift snapshots plus version-local docs; output: three separate backlog statuses and re-open triggers, with shared IoT discovery where useful. | No invented resource or local-history parity. Reopen only on published/observed versioned endpoint, schema and permission evidence. Existing spec-drift cadence is owner, not a new watcher. |
+
+No order serializes independent cheap documentation: slice 6 can run with slice 1. Review and test budgets are limited to available local tooling; hardware/credential blockers are explicit. Preserve issue #290 bulk client and alarm work, #291 URL-sourced list discovery, and Phase 8 N1–N11 independently; no issue is closed by a planning change.
+
+---
+
+## 4.10 Phase 8 addendum: 2026-11-15 competitor matrix (Protect 7.4.96 + Network 11 stats)
+
+Source: `~/inbox/unifi-competitor-gap-matrix-2026-11-15.md`. Elvis's coverage map is unchanged at 6 covered / 17 partial / 10 gaps until this addendum's code lands. Rival columns are claimed/documented, not live-verified. Close-next ranking from that matrix:
+
+| Rank | Item | This addendum |
+|---|---|---|
+| 1 | Protect external arm profiles | Implemented (mock-tested): `src/tools/protect_external_arm.py` against `/v1/external/arm-profiles`. Prerequisite NVR `featureFlags.useExternalAlarmManager` is now modelled. Arm/disarm/create/update/delete are not live-verified. |
+| 2 | Protect model additions (NVR featureFlags, sensor `isMountedIncorrectly`, camera `antiFlicker`) | Implemented (mock-tested). |
+| 3 | Protect `subscribe/updates` + speaker `stop-siren` | Implemented (mock-tested). Subscribe is a polling GET matching existing device/event subscribe tools, not a live websocket. |
+| 4 | Network 11 MODERN statistics engine | Implemented as local v2 reads (`get_statistics_source`, `get_recent_statistics_series`). Not in the Integration API 11.0.97 spec. Not live-verified. |
+| 5 | SD-WAN policy authoring | Still discovery. Both rivals match the read side; nobody authors typed policies. Issue #292. |
+| 6 | Standalone Network Application Server | Documentation/config parity only. No code in this addendum. |
+| 7 | OON objects | Rivals lead; not in this addendum. |
+| 8–14 | Capture, UPS, Live Flows, Matter/Thread/Topology, WiFi WAN, external lists, backups/ZBF/USG, 8.x docs | Discovery, watch, or leave as partials. Issues #290–#293. |
+
+Protect spec pin: `scripts/protect-api-spec-v7.4.96.json` (61 paths). New operations versus v7.3.70: `/v1/external/arm-profiles` family, `/v1/subscribe/updates`, `/v1/speakers/{id}/stop-siren`.
+
+Live-hardware verification of Protect 7.4.96 writes and Network 11 stats payloads remains open, same class as Phase 5a.
+
+---
+
 ## 5. Version roadmap
 
 | Version | Scope | Notes |
 |---|---|---|
+| v0.6.4 | Patch | **Release candidate 2026-10-25**: dependency/security maintenance, trusted PyPI publishing, and release metadata synchronization |
 | v0.6.1 | Patch | **Released 2026-10-14**: publishes the wheel, sdist and SBOM missing from v0.6.0 (immutable-release asset upload fixed), Supermemory v5 client |
 | v0.6.0 | Fleet Phases 0–5 + Phase 7 | **Released 2026-10-12**: multi-controller fleet stack (`docs/FLEET_SCALING_PLAN.md`), SIEM export and audit retention, Ansible playbook, Helm chart and `-fleet` images, agent setup prompts |
 | v0.5.0 | Phases 3 + 4 + 5a + 6 | **Tagged 2026-09-28, not published** (see the note below): 343 tools / 60 modules, Network v10.6.106 + Protect v7.3.68 + Mobility/InnerSpace/Carrier Fabric, transport auth hardening, spec-audit baseline. Folds the never-tagged `[0.4.0]` changelog entries |
 | v0.2.5 | Earlier release | Tag `v0.2.5`; `v0.2.6` exists only on `batch2-review*` branches, not `main` |
 | v1.0.0 | Phase 5 | Enterprise scale & operational excellence |
-| v0.7.0+ | Post-release increments | Access API if/when Ubiquiti publishes a spec; remaining Phase 5 items; a converge-and-idempotence test for the playbook; **Phase 8 (Network 11 / UniFi OS 6 compatibility)**, whose code and documentation half (N3 caveat, N5, N6, discovery for N7–N9) can ship ahead of the live-controller verification, and whose verification half (N1–N4) needs a Network 11 controller |
+| v0.7.0 | Post-release increments | **Released 2026-10-29**: Phase 8 code/doc halves (N3 caveat in the stats tool output, N1 doc steering, N6 USG gating), the 10.6.109 live-controller baseline evidence and the early N1 answer (`.analysis-reports/live-controller-10.6-baseline-2026-10-29/`), local-build deployment paths, native MCP prompts, live A2A capabilities, Redis webhook event bus, `UNIFI_MIXED_MODE`, and the converge-and-idempotence playbook test. Breaking: `list_top_applications` / `get_speed_test_history` / `get_historical_stats` return dicts |
+| v0.7.1+ | Later increments | Access API if/when Ubiquiti publishes a spec; remaining Phase 5 items; Phase 8's verification half (N1–N4 on a Network 11 controller, checklist step 5's UI capture, N5's URL-source field name, N1's deprecation decision) |
 
 ---
 
@@ -576,3 +662,78 @@ New documents introduced by the roadmap:
 The development plan is not complete until documentation and implementation tell the same story. When a new capability is added, update the spec, roadmap, endpoint docs, and test strategy in the same change set.
 
 The same rule applies to release support: a compatibility claim is only as good as the evidence behind it. The Network 11 position in §2.4 and §3.3 must be re-checked against each UniFi Network release — Ubiquiti publishes no Integration API changelog, so a release that changes the surface shows up as a live-controller observation, not as a notification. Each gap recorded in §3.3 carries either a status or a re-check trigger, and none may be promoted to "supported" without the evidence named in the Phase 8 exit criteria.
+
+## 9. Evidence-backed context expansion (EV series, after Phase 8)
+
+Input: `~/inbox/unifi-mcp-improvement.md`, a source-inspection report at `445ec3691d48d3c1113f205e3e256f48aa829e46`, not live or independent evidence. The local `main`, `origin/main` tracking ref, and this feature worktree HEAD matched that commit at the start of this work; no remote freshness check was performed. Relevant code and tests were inspected rather than treating the report as authority. This section appends IDs without renumbering the existing CG/N/phase work. SPEC §9 defines invariants; TODO tracks execution. Local tests, independent review, approved lab checks and live/deployment validation are distinct gates.
+
+### Decision record
+
+| Report recommendation | Decision and evidence/boundary |
+|---|---|
+| Add a separate capability manifest (T1) | Accepted with modification (EV-01): tool registry, prompt registry and generated agent card already derive availability; reconcile stale prose and test discovery instead of a second maintained registry. |
+| Replace all resource strings with structured JSON (T2/T3) | Rejected as a silent breaking change; accept additive versioned evidence (EV-02/03). Existing text URIs remain byte-contract compatible. Expensive, parameter-rich collection is a read-only tool, not a controller-URI template without routing/auth. |
+| Fleet/mixed controller resource URIs (F1/F2) | Deferred: current resources use process-wide settings; a URI parameter supplies neither routing nor authorization. EV-03 starts with one environment controller only and rejects DB/mixed modes until scope isolation is independently reviewed. |
+| Inventory/topology prompt and bounded collection (T2/T3) | Accepted with modification (EV-02/03/04): reuse the client resolver and integration read paths, no unbounded topology wrapper or claims of atomicity. Explicit links only; source observation time/freshness unknown when absent. |
+| Security audit/incident prompts (T4/T5) | Accepted for milestone 2 (EV-05/06), not evidence that reachability or complete telemetry exists. |
+| Baseline and drift storage (T6) | Deferred (EV-07) pending persistence owner, retention, redaction, canonicalization and authorization; do not add migrations merely for a resource. |
+| Plan-only scan prompt (T7) | Accepted with modification (EV-08); execution rejected in this scope. Future executor needs explicit target/privilege/exclusion/cancel/budget policy and separate approval. |
+| Approval-bound change planning (T8) | Deferred (EV-09) pending ownership of policy revision, expiry, replay protection, exact diff and state reconciliation; existing confirm/dry-run is not an approval object. |
+| Operations review and verification records (T9) | Deferred (EV-10) pending durable owner and scheduling boundary; MCP reads never schedule jobs. T10 independent review/lab remains a mandatory gate, not a feature claimed complete. |
+
+### Dependency-aware milestones
+
+| ID / priority / milestone | Scope and non-goals; dependencies / likely areas | Acceptance and required local tests; status |
+|---|---|---|
+| EV-01 P0 / M1 | Reconcile tool/prompt/resource advertising from live registries; `CLAUDE.md`, `README.md`, `docs/SKILLS.md`, `docs/PROMPTS.md`, generated card. No second registry. | Locally verified: reference counts removed, generated card and drift tests passed. Independent source review completed; live profile verification pending. |
+| EV-02 P0 / M1 | Typed, additive envelope in `src/models/evidence.py`; provenance, status, freshness, completeness, bounds, redaction. No rewrite of legacy resources. | Locally verified model and mocked minimization tests; independent source review completed. Unknown source time remains unknown; no live semantics proven. |
+| EV-03 P0 / M1 | Bounded local-only inventory/topology via `src/tools/`; existing UniFiClient/site resolver; no fleet/mixed resource URI, scans, writes or durable records. | Full offline suite passed (7,435 tests; 95.96% coverage); independent source review confirmed prior P1 repairs under the cooperative deadline. Strict bound remains EV-11; fleet/mixed routing deferred, lab pending. |
+| EV-04 P0 / M1 | `inventory_topology_review` in `src/prompts/catalog.py`; reference docs and generated card. Depends on EV-03 registration. | Locally verified prompt availability, validation and pure FastMCP retrieval; independent source review completed. Lab gate pending. |
+| EV-05 P1 / M2 | Security-configuration audit prompt; use existing firewall/ACL/VPN tools, no reachability claim. | Mock/prompt tests separate configuration from observed traffic; planned. |
+| EV-06 P1 / M2 | Evidence-led incident prompt; depends on EV-02, bounded event/flow semantics. No packet capture. | Time-window/coverage and missing/failed source tests; planned. |
+| EV-07 P1 / M3 | Baseline/drift design then implementation; storage owner and retention approval, scope policy, canonicalization, redaction. No migration yet. | Explicit ownership decision, compare added/removed/changed/unknown tests before drift prompt; deferred. |
+| EV-08 P1 / M4 | Planning-only scan contract; external executor/approval boundary. No active scanner. | Validate allowlist, exclusions, rate, duration, cancellation and no-execution tests; planned after EV-02. |
+| EV-09 P1 / M5 | Exact-target change-plan binding, state fingerprint, expiry, replay, outcome reconciliation; separate authorization for execution. | Negative binding/stale/replay/ambiguous-result tests and independent security review; deferred. |
+| EV-10 P2 / M6 | Operational review, durable verification ownership and approved lab gate; no background schedule on resource reads. | Independent source review, SDK protocol tests, lab controller validation and deployment approval recorded separately; deferred. |
+| EV-11 P1 / M1 follow-up | Decide strict hard-deadline semantics versus draining/cancelling in-flight reads; existing cooperative timer cannot force a non-cooperative cleanup to finish on time. No detached reads or new execution privileges. | Offline cancellation-delay test, explicit failure semantics, independent architecture/security review and lab timing test before any strict-SLA claim; blocked pending design. |
+
+The server owns code/MCP contracts; noesis-ansible owns provisioning, noesis-command-and-control owns operator interfaces/policy, noesis-agent-stack owns orchestration/approval contracts. These are handoffs only: this work changes none of those repositories. Milestone 1 does not imply a deployable or live-verified release. No report recommendation authorizes a controller read, scan, mutation or external push.
+
+Local EV-01–04 evidence: focused MCP/profile/resource/prompt/model/tool/fleet-tier
+run passed 298 tests on an offline documentation-address fixture; `make lint`
+and `make typecheck` passed. A broader unit run reached 1,710 passes but
+stopped on two mixed-mode tests whose old equality assumption conflicted with
+the deliberate EV-03 isolation. Those assertions were changed to require
+preservation of every old tool and exclusion of only the new read; targeted
+rerun passed. Independent review then found a real device-list shape with no
+`id`, a pre-collection deadline gap and a reference-doc schema mismatch. The
+first two have targeted regression tests and local repairs; the documentation
+now locates `source` per section. The revised focused suite, independent
+post-repair review, lab and broad-suite gates must be recorded separately;
+no controller observation is claimed from these local results.
+
+Subsequent full offline unit + coverage run (before review repairs): 7,429
+passed, coverage 95.94% against the 80% gate, one existing Starlette/httpx
+deprecation warning. Independent review of that revision failed on two P1
+findings: ID normalization could misattribute an uplink, and slow cancellation
+could overrun the stated deadline. Exact-ID matching now has a red-before-green
+regression test. Slow cancellation now fails closed rather than returning late
+evidence, but cannot guarantee strict wall-clock completion while also draining
+the reads; EV-11 is an explicit gate. Four offline FastMCP discovery/call and
+authorization tests cover mode/profile exposure, serialized read results,
+other-controller refusal and module-scoped denial. No lab or deployment proof.
+
+After regenerating `agent-card.json` from the updated tool docstring, the
+final offline unit/coverage run passed 7,435 tests, 95.96% coverage, with one
+Starlette/httpx deprecation warning. `make lint`, `make typecheck`, `make
+security` and `git diff --check` passed on the modified source before that
+run. The reviewer's two P1 findings were not acceptance: exact-ID matching
+and slow-cancel fail-closed behavior require fresh independent re-review.
+Strict wall-clock completion remains EV-11, not a claim for EV-03.
+
+A subsequent independent read-only review matched the source hashes and ran
+29 focused offline tests (44 deselected). It confirmed the two earlier P1
+repairs within the documented cooperative contract, found no new blocker in
+mode/profile discovery, wrapper authorization, prompt purity or resource
+compatibility, and retained EV-11 as a P1 hard-deadline design gap. This is
+review evidence, not lab interoperability or a release approval.

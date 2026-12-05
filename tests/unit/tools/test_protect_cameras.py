@@ -498,3 +498,17 @@ async def test_ptz_requires_confirm_and_dry_run_makes_no_call(mock_settings, too
     client_cls.assert_not_called()
     assert preview["dry_run"] is True
     assert preview["operation"] == tool
+
+
+@pytest.mark.asyncio
+async def test_get_protect_camera_surfaces_antiflicker(mock_settings, mock_client):
+    mock_client.get = AsyncMock(
+        return_value={
+            "id": "cam-1",
+            "name": "Front Door",
+            "videoMode": "antiFlicker",
+        }
+    )
+    with patch("src.tools.protect_cameras.ProtectClient", return_value=mock_client):
+        result = await get_protect_camera("cam-1", mock_settings)
+    assert result["videoMode"] == "antiFlicker"

@@ -1338,6 +1338,128 @@ class TestCreateFirewallPolicy:
             mock_client.post.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_create_firewall_policy_omits_create_allow_respond_by_default(
+        self, local_settings: Settings
+    ) -> None:
+        """An unspecified create_allow_respond must not reach the API.
+
+        Regression (issue #283): the tool defaulted the field to true, and
+        the API rejects a paired RESPOND rule for some zone pairs ("Firewall
+        policy create respond traffic not allowed") — a custom zone to the
+        Gateway zone. Leaving the field out lets the controller decide.
+        """
+        from src.tools.firewall_policies import create_firewall_policy
+
+        with patch("src.tools.firewall_policies.UniFiClient") as MockClient:
+            mock_client = AsyncMock()
+            mock_client._site_uuid_to_name = {}
+            MockClient.return_value.__aenter__.return_value = mock_client
+            mock_client.is_authenticated = True
+            mock_client.post.return_value = {
+                "_id": "new-id",
+                "name": "Test",
+                "action": "ALLOW",
+                "source": {"zone_id": "zone-internal", "matching_target": "ANY"},
+                "destination": {"zone_id": "zone-gateway", "matching_target": "ANY"},
+            }
+
+            await create_firewall_policy(
+                name="Test",
+                action="ALLOW",
+                site_id="default",
+                settings=local_settings,
+                confirm=True,
+            )
+
+            body = mock_client.post.call_args.kwargs["json_data"]
+            assert "create_allow_respond" not in body
+
+    @pytest.mark.asyncio
+    async def test_create_firewall_policy_dry_run_omits_create_allow_respond(
+        self, local_settings: Settings
+    ) -> None:
+        """The dry-run preview shows the payload that would be sent."""
+        from src.tools.firewall_policies import create_firewall_policy
+
+        with patch("src.tools.firewall_policies.UniFiClient") as MockClient:
+            mock_client = AsyncMock()
+            mock_client._site_uuid_to_name = {}
+            MockClient.return_value.__aenter__.return_value = mock_client
+
+            result = await create_firewall_policy(
+                name="Test",
+                action="ALLOW",
+                site_id="default",
+                settings=local_settings,
+                dry_run=True,
+            )
+
+            assert "create_allow_respond" not in result["policy"]
+
+    @pytest.mark.asyncio
+    async def test_create_firewall_policy_sends_explicit_create_allow_respond(
+        self, local_settings: Settings
+    ) -> None:
+        """An explicit value is still sent, true or false."""
+        from src.tools.firewall_policies import create_firewall_policy
+
+        with patch("src.tools.firewall_policies.UniFiClient") as MockClient:
+            mock_client = AsyncMock()
+            mock_client._site_uuid_to_name = {}
+            MockClient.return_value.__aenter__.return_value = mock_client
+            mock_client.is_authenticated = True
+            mock_client.post.return_value = {
+                "_id": "new-id",
+                "name": "Test",
+                "action": "ALLOW",
+                "source": {"zone_id": "zone-internal", "matching_target": "ANY"},
+                "destination": {"zone_id": "zone-gateway", "matching_target": "ANY"},
+            }
+
+            await create_firewall_policy(
+                name="Test",
+                action="ALLOW",
+                site_id="default",
+                settings=local_settings,
+                confirm=True,
+                create_allow_respond=True,
+            )
+
+            body = mock_client.post.call_args.kwargs["json_data"]
+            assert body["create_allow_respond"] is True
+
+    @pytest.mark.asyncio
+    async def test_create_firewall_policy_block_sends_create_allow_respond_false(
+        self, local_settings: Settings
+    ) -> None:
+        """BLOCK rules carry the field explicitly false; the API rejects it true."""
+        from src.tools.firewall_policies import create_firewall_policy
+
+        with patch("src.tools.firewall_policies.UniFiClient") as MockClient:
+            mock_client = AsyncMock()
+            mock_client._site_uuid_to_name = {}
+            MockClient.return_value.__aenter__.return_value = mock_client
+            mock_client.is_authenticated = True
+            mock_client.post.return_value = {
+                "_id": "new-id",
+                "name": "Test",
+                "action": "ALLOW",
+                "source": {"zone_id": "zone-internal", "matching_target": "ANY"},
+                "destination": {"zone_id": "zone-gateway", "matching_target": "ANY"},
+            }
+
+            await create_firewall_policy(
+                name="Test",
+                action="BLOCK",
+                site_id="default",
+                settings=local_settings,
+                confirm=True,
+            )
+
+            body = mock_client.post.call_args.kwargs["json_data"]
+            assert body["create_allow_respond"] is False
+
+    @pytest.mark.asyncio
     async def test_create_firewall_policy_api_error(self, local_settings: Settings) -> None:
         """Test error handling when API returns an error."""
         from src.tools.firewall_policies import create_firewall_policy
@@ -1539,15 +1661,20 @@ class TestCreateFirewallPolicy:
     @pytest.mark.parametrize(
         ("action", "allow_respond", "expected"),
         [
-            # Gateway destinations reject a respond rule, so the default is off.
-            ("ALLOW", None, False),
+            # Gateway destinations reject a respond rule, so ALLOW leaves the
+            # field out and the controller applies its own default.
+            ("ALLOW", None, None),
             ("BLOCK", None, False),
             ("ALLOW", True, True),
             ("ALLOW", False, False),
         ],
     )
     async def test_create_firewall_policy_allow_respond_default(
-        self, local_settings: Settings, action: str, allow_respond: bool | None, expected: bool
+        self,
+        local_settings: Settings,
+        action: str,
+        allow_respond: bool | None,
+        expected: bool | None,
     ) -> None:
         from src.tools.firewall_policies import create_firewall_policy
 
@@ -1565,7 +1692,7 @@ class TestCreateFirewallPolicy:
                 dry_run=True,
             )
 
-        assert result["policy"]["create_allow_respond"] is expected
+        assert result["policy"].get("create_allow_respond") is expected
 
     @pytest.mark.asyncio
     async def test_create_firewall_policy_allow_respond_needs_allow(
@@ -2816,3 +2943,127 @@ class TestGetZonePolicyMatrix:
 
         with pytest.raises(NotImplementedError):
             await get_zone_policy_matrix("default", cloud_settings)
+
+
+class TestPortParameterSchema:
+    """Port parameters must reach MCP clients as a plain string type.
+
+    ``str | None`` renders as ``anyOf: [string, null]``. Some MCP clients
+    drop the ``anyOf`` and send ``53`` as a JSON number, which the string
+    field then rejects. A plain ``str`` with an empty default keeps the
+    type visible, and an empty string still means "not set".
+    """
+
+    @pytest.fixture
+    def local_settings(self, monkeypatch: pytest.MonkeyPatch) -> Settings:
+        monkeypatch.setenv("UNIFI_API_KEY", "test-api-key")
+        monkeypatch.setenv("UNIFI_API_TYPE", "local")
+        monkeypatch.setenv("UNIFI_LOCAL_HOST", "192.168.2.1")
+        return Settings()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", ["create_firewall_policy", "update_firewall_policy"])
+    @pytest.mark.parametrize("param", ["source_port", "destination_port"])
+    async def test_port_schema_is_plain_string(
+        self, local_settings: Settings, tool_name: str, param: str
+    ) -> None:
+        from fastmcp import Client, FastMCP
+
+        from src.tool_registry import register_module_tools
+        from src.tools import firewall_policies as module
+
+        mcp = FastMCP("port-schema-test")
+        register_module_tools(mcp, module, local_settings, include=[tool_name])
+        async with Client(mcp) as client:
+            tools = {t.name: t for t in await client.list_tools()}
+
+        prop = tools[tool_name].inputSchema["properties"][param]
+        assert prop.get("type") == "string"
+        assert "anyOf" not in prop
+        assert prop.get("default") == ""
+
+    def test_normalize_port_none_and_value(self) -> None:
+        from src.tools.firewall_policies import _normalize_port
+
+        assert _normalize_port(None) is None
+        assert _normalize_port("53") == "53"
+        assert _normalize_port("") is None
+
+    @pytest.mark.asyncio
+    async def test_empty_port_means_not_set(self, local_settings: Settings) -> None:
+        from src.tools.firewall_policies import _zone_cache, create_firewall_policy
+
+        _zone_cache["default"] = {"z1": "z1", "z2": "z2"}
+        with patch("src.tools.firewall_policies.UniFiClient") as MockClient:
+            mock_client = AsyncMock()
+            mock_client._site_uuid_to_name = {}
+            MockClient.return_value.__aenter__.return_value = mock_client
+            mock_client.is_authenticated = True
+            mock_client.post.return_value = {
+                "_id": "p1",
+                "name": "Any",
+                "action": "ALLOW",
+                "enabled": True,
+                "protocol": "all",
+                "schedule": {"mode": "ALWAYS"},
+                "source": {"zone_id": "z1", "matching_target": "ANY"},
+                "destination": {"zone_id": "z2", "matching_target": "ANY"},
+            }
+            try:
+                await create_firewall_policy(
+                    name="Any",
+                    action="ALLOW",
+                    site_id="default",
+                    settings=local_settings,
+                    source_zone_id="z1",
+                    destination_zone_id="z2",
+                    source_port="",
+                    destination_port="",
+                    confirm=True,
+                )
+            finally:
+                _zone_cache.pop("default", None)
+
+            body = mock_client.post.call_args[1]["json_data"]
+            assert body["destination"]["port_matching_type"] == "ANY"
+            assert "port" not in body["destination"]
+            assert body["source"]["port_matching_type"] == "ANY"
+            assert "port" not in body["source"]
+
+    @pytest.mark.asyncio
+    async def test_port_with_whitespace_is_trimmed(self, local_settings: Settings) -> None:
+        from src.tools.firewall_policies import _zone_cache, create_firewall_policy
+
+        _zone_cache["default"] = {"z1": "z1", "z2": "z2"}
+        with patch("src.tools.firewall_policies.UniFiClient") as MockClient:
+            mock_client = AsyncMock()
+            mock_client._site_uuid_to_name = {}
+            MockClient.return_value.__aenter__.return_value = mock_client
+            mock_client.is_authenticated = True
+            mock_client.post.return_value = {
+                "_id": "p1",
+                "name": "DNS",
+                "action": "ALLOW",
+                "enabled": True,
+                "protocol": "udp",
+                "schedule": {"mode": "ALWAYS"},
+                "source": {"zone_id": "z1", "matching_target": "ANY"},
+                "destination": {"zone_id": "z2", "matching_target": "ANY"},
+            }
+            try:
+                await create_firewall_policy(
+                    name="DNS",
+                    action="ALLOW",
+                    site_id="default",
+                    settings=local_settings,
+                    source_zone_id="z1",
+                    destination_zone_id="z2",
+                    protocol="udp",
+                    destination_port=" 53 ",
+                    confirm=True,
+                )
+            finally:
+                _zone_cache.pop("default", None)
+
+            body = mock_client.post.call_args[1]["json_data"]
+            assert body["destination"]["port"] == "53"

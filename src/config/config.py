@@ -126,6 +126,19 @@ class Settings(BaseSettings):
         validation_alias="UNIFI_API_TYPE",
     )
 
+    mixed_mode: bool = Field(
+        default=False,
+        description=(
+            "Register the cloud and local tool modules together, for a deployment "
+            "whose controller registry holds both cloud controllers and local "
+            "gateways. Without it the exposed tool modules follow the single base "
+            "UNIFI_API_TYPE, so local-only tools are absent on a cloud-typed server "
+            "even when a local gateway is registered. Needs no base UNIFI_LOCAL_HOST: "
+            "the gateways come from the registry."
+        ),
+        validation_alias="UNIFI_MIXED_MODE",
+    )
+
     # Cloud API Configuration
     cloud_api_url: str = Field(
         default="https://api.ui.com",
@@ -160,6 +173,16 @@ class Settings(BaseSettings):
             "certificate instead of turning verification off."
         ),
         validation_alias="UNIFI_LOCAL_CA_FILE",
+    )
+
+    local_tls_server_name: str | None = Field(
+        default=None,
+        description=(
+            "Name to check the local controller's certificate against, and send as "
+            "SNI, when it is not UNIFI_LOCAL_HOST. UniFi OS's own certificate names "
+            "unifi.local, not the console's address."
+        ),
+        validation_alias="UNIFI_LOCAL_TLS_SERVER_NAME",
     )
 
     # Site Configuration
@@ -568,6 +591,15 @@ class Settings(BaseSettings):
         validation_alias="UNIFI_BACKUP_DOWNLOAD_DIR",
     )
 
+    packet_capture_download_dir: str = Field(
+        default=".",
+        description=(
+            "Directory that download_gateway_packet_capture writes into. "
+            "Only the caller-supplied filename is used."
+        ),
+        validation_alias="UNIFI_PACKET_CAPTURE_DOWNLOAD_DIR",
+    )
+
     # Supermemory Configuration (optional operator notes/context store)
     supermemory_enabled: bool = Field(
         default=False,
@@ -659,6 +691,7 @@ class Settings(BaseSettings):
         "audit_siem_ca_file",
         "audit_siem_buffer_dir",
         "local_ca_file",
+        "local_tls_server_name",
         "audit_retention_days",
         "audit_archive_dir",
         "audit_log_rotate_mb",
@@ -833,6 +866,19 @@ class Settings(BaseSettings):
             return False
         return self.local_ca_file or True
 
+    @property
+    def tls_server_name(self) -> str | None:
+        """Get the name the local controller's certificate is checked against.
+
+        Returns:
+            ``UNIFI_LOCAL_TLS_SERVER_NAME`` for a local controller with
+            verification on, else ``None`` (check the URL's host). Pass it
+            through :func:`src.api.tls.tls_event_hooks` before handing it to httpx.
+        """
+        if self.api_type in (APIType.CLOUD_V1, APIType.CLOUD_EA) or not self.local_verify_ssl:
+            return None
+        return self.local_tls_server_name
+
     def tls_warnings(self, controller: str | None = None) -> list[str]:
         """Return the warnings to log about the local controller's TLS settings.
 
@@ -859,6 +905,11 @@ class Settings(BaseSettings):
         if self.local_ca_file:
             warnings.append(
                 "UNIFI_LOCAL_CA_FILE is set but ignored because UNIFI_LOCAL_VERIFY_SSL=false."
+            )
+        if self.local_tls_server_name:
+            warnings.append(
+                "UNIFI_LOCAL_TLS_SERVER_NAME is set but ignored because "
+                "UNIFI_LOCAL_VERIFY_SSL=false."
             )
         return warnings
 
@@ -980,6 +1031,30 @@ class Settings(BaseSettings):
                 "Set UNIFI_API_TYPE=local and configure UNIFI_LOCAL_HOST."
             )
         return f"/proxy/network/v2/api/site/{site_id}"
+
+    def get_v2_global_api_path(self, endpoint: str) -> str:
+        """Get a controller-wide v2 API path (not site-scoped).
+
+        Network 11 statistics live here (``stats/source``,
+        ``stats/recent/series``). These routes 404 if they are nested
+        under ``/site/{site_id}``.
+
+        Args:
+            endpoint: Path after ``/proxy/network/v2/api/``
+
+        Returns:
+            Complete endpoint path: /proxy/network/v2/api/{endpoint}
+
+        Raises:
+            NotImplementedError: If api_type is not LOCAL
+        """
+        if self.api_type != APIType.LOCAL:
+            raise NotImplementedError(
+                "v2 API is only available with local gateway access. "
+                "Set UNIFI_API_TYPE=local and configure UNIFI_LOCAL_HOST."
+            )
+        endpoint = endpoint.lstrip("/")
+        return f"/proxy/network/v2/api/{endpoint}"
 
     def get_headers(self) -> dict[str, str]:
         """Get HTTP headers for API requests.

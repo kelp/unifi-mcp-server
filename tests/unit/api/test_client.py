@@ -15,6 +15,7 @@ from src.utils.exceptions import (
     NetworkError,
     RateLimitError,
     ResourceNotFoundError,
+    ValidationError,
 )
 
 
@@ -877,6 +878,258 @@ class TestUniFiClientResponseParsing:
 
 class TestUniFiClientBackupMethods:
     """Tests for backup-related client methods."""
+
+    @pytest.mark.asyncio
+    async def test_translate_endpoint_passes_through_unrecognised_paths(
+        self, mock_settings_local, caplog
+    ):
+        """The no-match fall-through returns the endpoint and names no identifier."""
+        import logging
+
+        client = UniFiClient(mock_settings_local)
+        odd = "/some/unknown/route/aa:bb:cc:dd:ee:ff"
+
+        with caplog.at_level(logging.DEBUG):
+            assert client._translate_endpoint(odd) == odd
+
+        assert "does not match known translation patterns" in caplog.text
+        assert "aa:bb:cc:dd:ee:ff" not in caplog.text
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_translate_endpoint_prefixes_integration_and_v1_paths(self, mock_settings_local):
+        client = UniFiClient(mock_settings_local)
+        assert (
+            client._translate_endpoint("/integration/v1/sites")
+            == "/proxy/network/integration/v1/sites"
+        )
+        assert client._translate_endpoint("/v1/devices") == "/proxy/network/v1/devices"
+        # An already-local path is returned untouched.
+        assert (
+            client._translate_endpoint("/proxy/network/api/s/default/stat/device")
+            == "/proxy/network/api/s/default/stat/device"
+        )
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_endpoint_logging_never_emits_a_mac_in_clear_text(
+        self, mock_settings_local, caplog
+    ):
+        """A device MAC in a URL path must not reach the logs unmasked.
+
+        CodeQL (py/clear-text-logging-sensitive-data) treats a MAC as private
+        data, and the capture tools necessarily put one in the request path.
+        This file's own convention is that identifiers are either masked by
+        sanitize_log_message or not logged at all, so assert on what the
+        handler actually emits rather than on the formatter.
+        """
+        import logging
+
+        client = UniFiClient(mock_settings_local)
+        mac = "aa:bb:cc:dd:ee:ff"
+        endpoint = f"/proxy/network/v2/api/site/site-uuid/pcap-status/{mac}"
+        client._site_uuid_to_name = {"site-uuid": "default"}
+
+        with caplog.at_level(logging.DEBUG):
+            translated = client._translate_endpoint(endpoint)
+
+        assert mac not in caplog.text
+        assert "site-uuid" not in caplog.text
+        # The translation still happened, it just is not narrated with the ids.
+        assert translated.endswith(f"/pcap-status/{mac}")
+        assert "/site/default/" in translated
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_download_bytes_uses_authenticated_controller_origin(self, mock_settings_local):
+        client = UniFiClient(mock_settings_local)
+        response = MagicMock(content=b"capture")
+
+        with patch.object(client.client, "get", new_callable=AsyncMock) as request:
+            request.return_value = response
+            content = await client.download_bytes("/proxy/network/v2/api/site/default/pcap-get/mac")
+
+        request.assert_awaited_once_with(
+            "https://192.168.2.1/proxy/network/v2/api/site/default/pcap-get/mac",
+            headers=None,
+        )
+        response.raise_for_status.assert_called_once_with()
+        assert content == b"capture"
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_download_bytes_sends_no_accept_header_by_default(self, mock_settings_local):
+        """The binary capture route is not content-negotiated."""
+        client = UniFiClient(mock_settings_local)
+
+        with patch.object(client.client, "get", new_callable=AsyncMock) as request:
+            request.return_value = MagicMock(content=b"capture")
+            await client.download_bytes("/proxy/network/v2/api/site/default/pcap-get/mac")
+
+        request.assert_awaited_once_with(
+            "https://192.168.2.1/proxy/network/v2/api/site/default/pcap-get/mac",
+            headers=None,
+        )
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_download_bytes_sends_the_requested_accept_header(self, mock_settings_local):
+        """A content-negotiated route needs the media type named explicitly.
+
+        The console answers 406 Not Acceptable for the text rendering unless
+        the request asks for text/plain.
+        """
+        client = UniFiClient(mock_settings_local)
+
+        with patch.object(client.client, "get", new_callable=AsyncMock) as request:
+            request.return_value = MagicMock(content=b"===== BEGIN br3.pcap =====\n")
+            content = await client.download_bytes(
+                "/proxy/network/v2/api/site/default/pcap-get/mac/txt",
+                accept="text/plain",
+            )
+
+        request.assert_awaited_once_with(
+            "https://192.168.2.1/proxy/network/v2/api/site/default/pcap-get/mac/txt",
+            headers={"Accept": "text/plain"},
+        )
+        assert content.startswith(b"===== BEGIN")
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_download_bytes_translates_a_site_uuid_for_v2(self, mock_settings_local):
+        """A v2 route rejects the UUID callers hold, so translate it centrally."""
+        client = UniFiClient(mock_settings_local)
+        client._site_uuid_to_name = {"site-uuid": "default"}
+
+        with patch.object(client.client, "get", new_callable=AsyncMock) as request:
+            request.return_value = MagicMock(content=b"capture")
+            await client.download_bytes("/proxy/network/v2/api/site/site-uuid/pcap-get/mac")
+
+        assert "/site/default/pcap-get/mac" in request.call_args[0][0]
+        assert "site-uuid" not in request.call_args[0][0]
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_download_backup_uses_the_dl_autobackup_path(self, mock_settings_local):
+        """Autobackups are served from /dl/autobackup/ on a UniFi OS console.
+
+        Regression (issue #281): the old path /proxy/network/data/backup/
+        404s for every backup on a console, so download_backup failed for
+        the automatic backups list-backups reports. Verified live against a
+        UniFi OS console on Network 10.6.109.
+        """
+        client = UniFiClient(mock_settings_local)
+        client._site_uuid_to_name = {"default": "default"}
+        filename = "autobackup_10.6.109_20261105_0515_1793514600049.unf"
+
+        with patch.object(client, "resolve_site_id", new=AsyncMock(return_value="default")):
+            mock_response = MagicMock()
+            mock_response.status_code = 200
+            mock_response.content = b"\xe4}Z\x01backup-bytes"
+
+            with patch.object(client.client, "get", new_callable=AsyncMock) as mock_get:
+                mock_get.return_value = mock_response
+                content = await client.download_backup("default", filename)
+
+        assert content == b"\xe4}Z\x01backup-bytes"
+        url = mock_get.call_args[0][0]
+        assert f"/proxy/network/dl/autobackup/{filename}" in url
+        assert "/data/backup/" not in url
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_download_backup_uses_the_dl_backup_path_for_manual_backups(
+        self, mock_settings_local
+    ):
+        """A manually created backup is served from /dl/backup/."""
+        client = UniFiClient(mock_settings_local)
+        client._site_uuid_to_name = {"default": "default"}
+        filename = "backup_2026-11-06_12-34-56.unf"
+
+        with patch.object(client, "resolve_site_id", new=AsyncMock(return_value="default")):
+            mock_response = MagicMock()
+            mock_response.status_code = 200
+            mock_response.content = b"manual-backup"
+
+            with patch.object(client.client, "get", new_callable=AsyncMock) as mock_get:
+                mock_get.return_value = mock_response
+                content = await client.download_backup("default", filename)
+
+        assert content == b"manual-backup"
+        url = mock_get.call_args[0][0]
+        assert f"/proxy/network/dl/backup/{filename}" in url
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_delete_backup_uses_the_backup_command(self, mock_settings_local):
+        """A backup is deleted by the command that lists the backups.
+
+        The old route, DELETE /proxy/network/api/backup/delete-backup/{filename},
+        answered api.err.NoSiteContext on a UniFi OS console: it needs a site
+        context it never carried.
+        """
+        client = UniFiClient(mock_settings_local)
+        client._site_uuid_to_name = {"default": "default"}
+        filename = "autobackup_10.6.109_20261105_0515_1793514600049.unf"
+
+        with patch.object(client, "resolve_site_id", new=AsyncMock(return_value="default")):
+            with patch.object(client, "post", new_callable=AsyncMock) as mock_post:
+                mock_post.return_value = {"meta": {"rc": "ok"}, "data": []}
+                result = await client.delete_backup("default", filename)
+
+        assert result["meta"]["rc"] == "ok"
+        endpoint = mock_post.call_args[0][0]
+        payload = mock_post.call_args.kwargs["json_data"]
+        assert endpoint == "/proxy/network/api/s/default/cmd/backup"
+        assert payload == {"cmd": "delete-backup", "filename": filename}
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_delete_backup_names_the_backup_it_cannot_find(self, mock_settings_local):
+        """A backup the controller does not know is named in the error."""
+        client = UniFiClient(mock_settings_local)
+        client._site_uuid_to_name = {"default": "default"}
+        filename = "autobackup_gone.unf"
+
+        with patch.object(client, "resolve_site_id", new=AsyncMock(return_value="default")):
+            with patch.object(
+                client,
+                "post",
+                new_callable=AsyncMock,
+                side_effect=ResourceNotFoundError("resource", "/endpoint"),
+            ):
+                with pytest.raises(ResourceNotFoundError) as excinfo:
+                    await client.delete_backup("default", filename)
+
+        assert filename in str(excinfo.value)
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_delete_backup_refuses_a_path_in_the_filename(self, mock_settings_local):
+        """The filename is checked before it reaches the controller."""
+        client = UniFiClient(mock_settings_local)
+        client._site_uuid_to_name = {"default": "default"}
+
+        with patch.object(client, "resolve_site_id", new=AsyncMock(return_value="default")):
+            with pytest.raises(ValidationError):
+                await client.delete_backup("default", "../../etc/passwd")
+
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_delete_backup_uses_the_cloud_route(self, mock_settings):
+        """The cloud API keeps its own route."""
+        client = UniFiClient(mock_settings)
+        filename = "backup_2026-11-06_12-34-56.unf"
+
+        with patch.object(client, "resolve_site_id", new=AsyncMock(return_value="site-uuid")):
+            with patch.object(client, "delete", new_callable=AsyncMock) as mock_delete:
+                mock_delete.return_value = {"meta": {"rc": "ok"}}
+                await client.delete_backup("default", filename)
+
+        endpoint = mock_delete.call_args[0][0]
+        assert endpoint == "/ea/sites/site-uuid/backups/backup_2026-11-06_12-34-56.unf"
+        await client.close()
 
     @pytest.mark.asyncio
     async def test_get_restore_status_returns_not_supported(self, mock_settings):

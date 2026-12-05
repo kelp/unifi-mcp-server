@@ -2,14 +2,14 @@
 
 Agent skills are Markdown files with YAML frontmatter (`name`, `description`) that an AI agent reads on demand. They tell the agent which UniFi tools exist, which API mode each needs, and how to use them safely, without keeping every tool definition in context.
 
-This repository ships two sets of skills in `skills/`, one folder per skill:
+The `skills/` directory holds all agent skills, one folder per skill.
 
 - **Operator skills** help an agent *use* a running UniFi MCP server.
 - **Developer skills** help a coding agent *change* this codebase.
 
-The root `SKILL.md` is a one-file overview of the whole server (setup, API modes, capability domains, example prompts).
+`skills/unifi-mcp-setup/` is a one-file overview of the whole server (setup, API modes, capability domains, example prompts). It used to live at the repository root as `SKILL.md`, but package-skill installers such as `npx skills` only install a root-level `SKILL.md` and ignore everything under `skills/`, which hid every other skill from those tools. It now lives alongside the rest, in `skills/unifi-mcp-setup/SKILL.md`.
 
-A third skill, `mintlify-docs`, lives in `.mintlify/skills/` because Mintlify serves it from there. It helps an agent maintain, validate and publish this site's documentation.
+The Mintlify site exposes all 16 library skills through matching entries in `.mintlify/skills/`. The separate `mintlify-docs` maintenance skill lives there too; it is site tooling rather than part of the 16-skill UniFi library.
 
 ---
 
@@ -21,7 +21,12 @@ A third skill, `mintlify-docs`, lives in `.mintlify/skills/` because Mintlify se
 | `skills/unifi-devices/` | Inventory, adoption, restarts and upgrades, radios, port profiles, switching, topology, diagnostics |
 | `skills/unifi-security/` | Firewall rules and groups, zone-based firewall, ACL rules, port forwarding, VPN, content filtering |
 | `skills/unifi-system/` | Sites, backups, QoS and traffic routes, traffic flows, DPI, RADIUS, guest portal, traffic matching lists |
+| `skills/unifi-protect/` | Cameras, NVRs, alarm hubs, sensors, chimes, sirens, lights, views and viewers |
+| `skills/unifi-fleet-operations/` | Running a multi-controller deployment: controller selection, fleet health, the fan-out budget, registry and token management |
 | `skills/unifi-channel-planning/` | Building a low-interference WiFi channel plan from neighbor scans |
+| `skills/unifi-discovery/` | Finding what a deployment exposes, and choosing between local, cloud and fleet mode |
+| `skills/unifi-safe-changes/` | The `confirm` and `dry_run` gates, the read-only and dry-run modes, what can break the network, and how to roll back |
+| `skills/unifi-mcp-setup/` | One-file overview of the whole server: install, env vars, API-mode feature matrix, `UNIFI_PROFILE` |
 
 ## Developer skills (changing the codebase)
 
@@ -32,8 +37,19 @@ A third skill, `mintlify-docs`, lives in `.mintlify/skills/` because Mintlify se
 | `skills/unifi-security-tools/` | Firewall, ZBF, ACL, traffic matching list, port forward and RADIUS tools, and their risk tiers |
 | `skills/unifi-protect-tools/` | The `protect_*` modules: Protect client and paths, v7 models, the write pattern |
 | `skills/unifi-cloud-fleet-tools/` | Site Manager, connector, integration API, Mobility, InnerSpace, Carrier, and the fleet stack |
+| `skills/unifi-docs-sync/` | Keeping the tools, the A2A agent card, the native prompt catalog and the documentation synchronized |
 
 The developer skills are also kept in `.claude/skills/` (Claude Code loads them automatically in this repository) and `.agents/skills/` (Codex and other agents). `skills/` is the source of truth: `tests/unit/test_agent_docs.py` fails if a copy differs, and checks that the developer skills cite only paths and names that exist.
+
+Two further guards read the live tool registry and fail when a skill drifts
+from it. `tests/unit/test_skill_tool_references.py` rejects a skill table
+that names a tool the server does not register, and
+`tests/unit/test_skill_parameter_references.py` rejects a skill that states
+an argument the tool's schema does not have. The second reads an explicit
+argument list, so prose that mentions a response field or a contrasting
+spelling is not mistaken for an argument claim. The first also compares any
+tool count or module count a skill or the README states with the live
+registry, so a figure in prose cannot go stale without the suite noticing.
 
 The `mintlify-docs` skill follows the same pattern with a different source of truth: `.mintlify/skills/mintlify-docs/SKILL.md` is the original, and `.claude/skills/mintlify-docs/` and `.agents/skills/mintlify-docs/` hold copies of it. The same test keeps those copies in sync.
 
@@ -55,8 +71,8 @@ cp -r skills/unifi-network skills/unifi-devices skills/unifi-security \
 # Or just one
 cp -r skills/unifi-security ~/.claude/skills/
 
-# The one-file overview, as a skill named "unifi"
-mkdir -p ~/.claude/skills/unifi && cp SKILL.md ~/.claude/skills/unifi/SKILL.md
+# The one-file overview, as a skill named "unifi-mcp-setup"
+cp -r skills/unifi-mcp-setup ~/.claude/skills/
 
 # Into another project instead of your home directory
 cp -r skills/unifi-network /path/to/project/.claude/skills/
@@ -91,14 +107,18 @@ A skill keeps tool guidance out of context until needed. `UNIFI_PROFILE` goes fu
 
 | Profile | Modules | Tools |
 |---|---|---|
-| `network` | channel_planning, client_management, clients, dhcp_reservations, dns_management, network_config, networks, vouchers, wans, wifi | 48 |
-| `devices` | device_control, device_migration, devices, diagnostics, mac_tags, port_profiles, switching, topology | 53 |
-| `security` | acls, content_filtering, firewall, firewall_groups, firewall_policies, firewall_zones, port_forwarding, site_vpn, vpn | 47 |
-| `system` | application, backups, connector, dpi, dpi_tools, events, integration_api, the Protect modules, qos, radius, reference_data, site_manager, sites, traffic_flows, traffic_matching_lists | 182 |
-| `protect` | the 15 `protect_*` modules | 75 |
-| `mobility` / `innerspace` / `carrier` | one module each (cloud APIs, every mode) | 12 / 10 / 15 |
-| `minimal` | clients, devices, sites | 19 |
-| *(unset or `all`)* | every module for the API type | 343 local, 71 cloud |
+| `network` | channel_planning, client_management, clients, dhcp_reservations, dns_management, network_config, networks, vouchers, wans, wifi | runtime discovery |
+| `devices` | device_control, device_migration, devices, diagnostics, inventory_evidence (single local controller only), mac_tags, port_profiles, switching, topology | runtime discovery |
+| `security` | acls, content_filtering, firewall, firewall_groups, firewall_policies, firewall_zones, port_forwarding, site_vpn, vpn | runtime discovery |
+| `system` | application, backups, connector, dpi, dpi_tools, events, integration_api, the Protect modules, qos, radius, reference_data, site_manager, sites, traffic_flows, traffic_matching_lists | runtime discovery |
+| `protect` | the `protect_*` modules | runtime discovery |
+| `mobility` / `innerspace` / `carrier` | cloud API modules | runtime discovery |
+| `minimal` | clients, devices, sites | runtime discovery |
+| *(unset or `all`)* | eligible modules for the API type and controller configuration | runtime discovery |
+
+Counts vary by API mode and controller configuration. Use `tools/list` for the
+active server; [agent-card.json](../agent-card.json) is generated for the
+pinned default local configuration, not a universal capability inventory.
 
 An unknown profile logs a warning and loads every module. To expose only non-mutating tools in any profile, set `UNIFI_READ_ONLY=true`.
 

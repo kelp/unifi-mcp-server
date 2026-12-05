@@ -25,9 +25,9 @@ Requires cloud API or Site Manager access.
 | Tool | Description |
 |---|---|
 | `list_all_sites_aggregated` | Aggregated status across all sites |
-| `get_site_health_summary` | Health scores for one or all sites |
+| `get_site_health_summary` | Device availability from counts, WAN uptime, and separately reported issue entries |
 | `get_site_inventory` | Device inventory aggregated by site |
-| `compare_site_performance` | Compare performance metrics across sites |
+| `compare_site_performance` | Compare reported WAN and device availability metrics across sites |
 | `get_cross_site_statistics` | Cross-site bandwidth and usage |
 | `search_across_sites` | Search clients/devices across all sites |
 | `get_internet_health` | Internet health score and metrics |
@@ -40,6 +40,12 @@ Requires cloud API or Site Manager access.
 | `get_sdwan_config_status` | Get deployment status of an SD-WAN config |
 | `list_vantage_points` | List ISP vantage points |
 | `get_version_control` | Get firmware version control policy |
+
+Site Manager `status` and `health_status` describe device availability from
+reported counts. An `internetIssues` entry alone does not prove a current fault.
+Use `status_source`, `status_reason`, and the separate reported issue fields
+when explaining a result. Use small paginated Network integration tool reads
+for client or device details rather than bulk raw controller responses.
 
 ## Backups
 
@@ -62,6 +68,12 @@ Requires cloud API or Site Manager access.
 | Tool | Description |
 |---|---|
 | `list_traffic_routes` | List UniFi Traffic Routes (policy-based routing, e.g. clients or domains via VPN); local API only |
+| `get_smart_queue_status` | The Smart Queue configuration and status |
+| `configure_smart_queue` | Configure Smart Queue (requires `confirm=True`) |
+
+There is **no** tool for creating, updating or deleting a traffic route.
+The server can read the routes the controller already has and can configure
+Smart Queue, but a new route must be created in the console UI.
 
 ## Traffic Flow Analytics (local API only)
 
@@ -104,6 +116,14 @@ Requires cloud API or Site Manager access.
 | `list_dpi_applications` | Full list of recognized DPI applications |
 | `list_dpi_categories` | DPI application categories |
 | `list_countries` | Country codes for geo-based filtering |
+| `get_statistics_source` | Network 11 stats engine source (`LEGACY` or `MODERN`) |
+| `get_recent_statistics_series` | MODERN-engine recent series (`wanBySite`, HOUR/DAY/WEEK/MONTH) |
+
+`get_historical_stats(source="auto")` picks the engine for you: MODERN
+`wanBySite` for `subject="site"` when the controller reports MODERN, and
+the legacy `stat/report` archive otherwise. The default stays `legacy`,
+because the legacy archive carries attributes (`num_sta`, `wlan_bytes`)
+that the MODERN WAN series does not.
 
 ## RADIUS & Guest Portal
 
@@ -139,13 +159,17 @@ Get top flows for the last 30 minutes, then get client flow aggregation
 to identify which device is responsible
 
 # Block Netflix on guest network
-Get DPI categories, find the streaming category ID, then block_flow_application
-for that category on the guest VLAN zone
+Get DPI categories, find the streaming category ID, then look up the flows
+matching it and block each one with block_flow_application, passing the
+flow_id of that flow. The tool blocks the destination of one flow, so it
+takes a flow_id and an optional duration, not a category and not a zone.
 
 # Set up RADIUS for WPA2-Enterprise
-Create RADIUS profile with your auth server, then update the corporate SSID
-to use WPA2-Enterprise with that profile
+Create a RADIUS profile with create_radius_profile. It needs the auth
+server's address and the shared secret (auth_secret) - the secret is
+mandatory, not optional. Then update the corporate SSID to use WPA2-
+Enterprise with that profile.
 
-# Route IoT traffic through VPN
-Create traffic route: source=IoT-VLAN, gateway=VPN-tunnel, priority=high
+# Review the routes that exist
+list_traffic_routes to see the source, gateway and priority of each route
 ```

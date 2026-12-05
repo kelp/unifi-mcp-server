@@ -3,10 +3,12 @@
 from typing import Any
 
 from ..api import UniFiClient
-from ..config import Settings
+from ..config import APIType, Settings
 from ..models import Device, IntegrationDevice
 from ..utils import (
     APIError,
+    AuthenticationError,
+    NetworkError,
     ResourceNotFoundError,
     ValidationError,
     audit_action,
@@ -19,6 +21,7 @@ from ..utils import (
     validate_mac_address,
     validate_site_id,
 )
+from ..utils.device_lookup import find_device
 from ..utils.tool_kind import read_tool, write_tool
 
 
@@ -67,30 +70,10 @@ async def get_device_details(site_id: str, device_id: str, settings: Settings) -
         is_mac = True
     logger = get_logger(__name__, settings.log_level)
 
-    def _norm_mac(value: str) -> str:
-        return value.lower().replace(":", "")
-
     async with UniFiClient(settings) as client:
         await client.authenticate()
 
         resolved_site_id = await client.resolve_site_id(site_id)
-
-        async def _integration_devices() -> list[dict[str, Any]]:
-            devices: list[dict[str, Any]] = []
-            offset = 0
-            while True:
-                response = await client.get(
-                    settings.get_integration_path(f"sites/{resolved_site_id}/devices"),
-                    params={"offset": offset, "limit": 100},
-                )
-                batch = response if isinstance(response, list) else response.get("data", [])
-                if not batch:
-                    break
-                devices.extend(batch)
-                if len(batch) < 100:
-                    break
-                offset += len(batch)
-            return devices
 
         # Fast path: direct detail lookup. Only meaningful for UUID/ObjectId
         # identifiers; a MAC is never a valid detail-route segment.
@@ -120,7 +103,7 @@ async def get_device_details(site_id: str, device_id: str, settings: Settings) -
                     )
                 )
 
-        devices = await _integration_devices()
+        devices = await _list_integration_devices(client, settings, site_id)
 
         # Legacy ObjectId resolution: integration records carry no ``_id``, so
         # map the ObjectId to a MAC through the legacy stats list and match on
@@ -197,7 +180,9 @@ async def get_device_statistics(site_id: str, device_id: str, settings: Settings
     async with UniFiClient(settings) as client:
         await client.authenticate()
 
-        if len(device_id) == 36:
+        # The cloud listing reports devices under their integration UUID, so
+        # only the local API reads the integration statistics route.
+        if len(device_id) == 36 and settings.api_type == APIType.LOCAL:
             site_uuid = await client.resolve_site_id(site_id)
             latest = await client.get(
                 settings.get_integration_path(
@@ -212,22 +197,25 @@ async def get_device_statistics(site_id: str, device_id: str, settings: Settings
         response = await client.get(f"/ea/sites/{site_id}/devices")
         devices_data = response.get("data", []) if isinstance(response, dict) else response
 
-        for device_data in devices_data:
-            if device_data.get("_id") == device_id:
-                # Extract statistics
-                stats = {
-                    "device_id": device_id,
-                    "uptime": device_data.get("uptime", 0),
-                    "cpu": device_data.get("cpu"),
-                    "mem": device_data.get("mem"),
-                    "tx_bytes": device_data.get("tx_bytes", 0),
-                    "rx_bytes": device_data.get("rx_bytes", 0),
-                    "bytes": device_data.get("bytes", 0),
-                    "state": device_data.get("state"),
-                    "uplink_depth": device_data.get("uplink_depth"),
-                }
-                logger.info(sanitize_log_message(f"Retrieved statistics for device {device_id}"))
-                return stats
+        # The listing reports the device under its integration UUID, its
+        # legacy ObjectId or its MAC, and the caller may pass any of
+        # them; the shared resolver accepts all three.
+        device_data = find_device(devices_data, device_id)
+        if device_data:
+            # Extract statistics
+            stats = {
+                "device_id": device_id,
+                "uptime": device_data.get("uptime", 0),
+                "cpu": device_data.get("cpu"),
+                "mem": device_data.get("mem"),
+                "tx_bytes": device_data.get("tx_bytes", 0),
+                "rx_bytes": device_data.get("rx_bytes", 0),
+                "bytes": device_data.get("bytes", 0),
+                "state": device_data.get("state"),
+                "uplink_depth": device_data.get("uplink_depth"),
+            }
+            logger.info(sanitize_log_message(f"Retrieved statistics for device {device_id}"))
+            return stats
 
         raise ResourceNotFoundError("device", device_id)
 
@@ -237,6 +225,74 @@ _INTEGRATION_PAGE_SIZE = 100
 # The integration API reports no ``type``. The capability names under ``features`` stand in for
 # the legacy ``uap`` / ``usw`` values.
 _TYPE_FEATURES = {"uap": "accessPoint", "usw": "switching"}
+
+
+def _norm_mac(value: str) -> str:
+    """A MAC address without its separators, in lower case.
+
+    The formats are the ones ``validate_mac_address`` accepts: colon,
+    dash or dot separated, or plain.
+    """
+    return value.strip().lower().replace(":", "").replace("-", "").replace(".", "")
+
+
+async def _fill_missing_device_ids(
+    client: UniFiClient,
+    settings: Settings,
+    site_id: str,
+    devices: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fill in the device ids the controller left out of the list.
+
+    Ubiquiti's specification has the integration device overview carrying
+    an ``id``, but a console on Network 10.6.109 answers the list without
+    one, and the record then fails the model's validation. The legacy
+    stats list reports the same device under its legacy ObjectId and its
+    MAC, so the id is taken from there and matched on the MAC.
+
+    Args:
+        client: Authenticated UniFi client
+        settings: Application settings
+        site_id: Site identifier, as the caller named it (the legacy
+            stats route is addressed by the site's name, not its UUID)
+        devices: Device records from the integration API
+
+    Returns:
+        The records, each with an id where one could be found
+    """
+    logger = get_logger(__name__, settings.log_level)
+    try:
+        response = await client.get(settings.get_site_api_path(site_id, "stat/device"))
+    except (APIError, AuthenticationError, NetworkError) as e:
+        # Best-effort by design, as in topology's _fetch_legacy_stats: the
+        # enrichment is optional, and AuthenticationError is not an APIError
+        # subclass, so a controller that refuses this route with 401/403
+        # must degrade to the records it did give rather than fail the call.
+        logger.debug(sanitize_log_message(f"No legacy device list: {e}"))
+        return devices
+
+    legacy = response if isinstance(response, list) else response.get("data", [])
+    by_mac: dict[str, str] = {}
+    for item in legacy:
+        if not isinstance(item, dict):
+            continue
+        mac = item.get("mac")
+        legacy_id = item.get("_id")
+        if isinstance(mac, str) and isinstance(legacy_id, str) and legacy_id:
+            by_mac[_norm_mac(mac)] = legacy_id
+
+    filled: list[dict[str, Any]] = []
+    for device in devices:
+        if device.get("id"):
+            filled.append(device)
+            continue
+        mac = device.get("macAddress") or device.get("mac")
+        legacy_id = by_mac.get(_norm_mac(mac)) if isinstance(mac, str) else None
+        if legacy_id:
+            filled.append({**device, "id": legacy_id})
+        else:
+            filled.append(device)
+    return filled
 
 
 async def _list_integration_devices(
@@ -271,6 +327,8 @@ async def _list_integration_devices(
         if len(batch) < _INTEGRATION_PAGE_SIZE:
             break
         offset += len(batch)
+    if any(not d.get("id") for d in devices):
+        devices = await _fill_missing_device_ids(client, settings, site_id, devices)
     return devices
 
 
@@ -427,7 +485,9 @@ async def list_pending_devices(
         offset: Number of devices to skip
 
     Returns:
-        List of pending device dictionaries
+        List of pending device dictionaries. A pending device has no
+        controller ID yet, so its ``id`` is ``None``; key it by ``mac``,
+        which is what ``adopt_device`` takes.
     """
     site_id = validate_site_id(site_id)
     limit, offset = validate_limit_offset(limit, offset)

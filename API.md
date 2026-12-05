@@ -6,11 +6,15 @@ This document provides comprehensive documentation for the Model Context Protoco
 
 - [Overview](#overview)
 - [Configuration](#configuration)
+- [Connecting to the cloud API and local gateways together](#connecting-to-the-cloud-api-and-local-gateways-together)
 - [Authentication](#authentication)
 - [Performance Tracking](#performance-tracking)
 - [MCP Tools](#mcp-tools)
 - [MCP Resources](#mcp-resources)
-- [Error Handling](#error-handling)
+- [MCP Prompts](#mcp-prompts)
+- [A2A Endpoints](#a2a-endpoints)
+- [A2A Error Handling](#a2a-error-handling)
+- [Resource Error Handling](#resource-error-handling)
 - [Rate Limiting](#rate-limiting)
 - [Examples](#examples)
 
@@ -97,10 +101,12 @@ Configure the MCP server using environment variables:
 |----------|-------------|----------|---------|
 | `UNIFI_API_KEY` | UniFi API Key (used for both Network and Site Manager APIs) | Yes | - |
 | `UNIFI_API_TYPE` | API type: `cloud-ea`, `cloud-v1`, or `local` | No | `cloud-ea` |
+| `UNIFI_MIXED_MODE` | Expose the cloud **and** local tool modules together, for a fleet whose registry holds both cloud controllers and local gateways. Without it the exposed modules follow the single `UNIFI_API_TYPE`, so local-only tools are missing on a cloud-typed server even when a local gateway is registered. Needs no `UNIFI_LOCAL_HOST`: the gateways come from the registry. See [Connecting to the cloud API and local gateways together](#connecting-to-the-cloud-api-and-local-gateways-together) | No | `false` |
 | `UNIFI_LOCAL_HOST` | Local gateway hostname or IP (required when `UNIFI_API_TYPE=local`) | No* | - |
-| `UNIFI_LOCAL_PORT` | Local gateway port | No | `443` |
+| `UNIFI_LOCAL_PORT` | Local gateway port. `443` for a UniFi OS appliance (Dream Machine, Cloud Key); `11443` for UniFi OS Server 5.1.15+; `8443` for a legacy self-hosted Network Application Server — see [Which console port to point at](#which-console-port-to-point-at) for the caveats | No | `443` |
 | `UNIFI_LOCAL_VERIFY_SSL` | Verify the local gateway's TLS certificate. Setting `false` logs a startup warning; prefer `UNIFI_LOCAL_CA_FILE` for self-signed certs | No | `true` |
-| `UNIFI_LOCAL_CA_FILE` | CA certificate (PEM) to verify the local gateway with, in place of the default roots. Checked at startup | No | - |
+| `UNIFI_LOCAL_CA_FILE` | CA certificate (PEM) to verify the local gateway with, in place of the default roots. Checked at startup. Can be the console's own self-signed certificate | No | - |
+| `UNIFI_LOCAL_TLS_SERVER_NAME` | Name to check the local gateway's certificate against, and send as SNI, when it is not `UNIFI_LOCAL_HOST`. UniFi OS's own certificate names `unifi.local`, not the console's address | No | - |
 | `UNIFI_CLOUD_API_URL` | UniFi Cloud API base URL | No | `https://api.ui.com` |
 | `UNIFI_DEFAULT_SITE` | Default site ID | No | `default` |
 | `UNIFI_RATE_LIMIT_REQUESTS` | Max requests per rate limit period | No | `100` |
@@ -160,6 +166,7 @@ Configure the MCP server using environment variables:
 | `LOG_API_REQUESTS` | Log each controller API request | No | `true` |
 | `UNIFI_CACHE_TTL` | Accepted but not used: read-cache lifetimes are fixed per resource type (sites, networks and WLANs 5 min, devices 1 min, clients 30 s) | No | `300` |
 | `UNIFI_BACKUP_DOWNLOAD_DIR` | Directory `download_backup` writes into; the caller names only the file | No | `.` |
+| `UNIFI_PACKET_CAPTURE_DOWNLOAD_DIR` | Directory `download_gateway_packet_capture` writes into; the caller names only the file, and captures are written mode `0600` | No | `.` |
 | `SUPERMEMORY_ENABLED` | Enable the Supermemory integration for operator notes | No | `false` |
 | `SUPERMEMORY_API_KEY` | Supermemory API key | With `SUPERMEMORY_ENABLED` | unset |
 
@@ -187,6 +194,188 @@ mcp:
 ```
 
 **Note:** Environment variables take precedence over configuration file settings.
+
+## Connecting to the cloud API and local gateways together
+
+One server can talk to the UniFi cloud API, to a local gateway, or to several
+of each at once. Three topologies are supported; which one you are in is
+decided by whether `DATABASE_URL` is set and whether `UNIFI_MIXED_MODE` is on.
+
+### 1. One controller, from the environment
+
+No `DATABASE_URL`. `UNIFI_API_TYPE` picks the backend and the `UNIFI_*`
+variables describe it; the registry holds a single controller named `default`.
+
+```env
+# Cloud
+UNIFI_API_TYPE=cloud-ea
+UNIFI_API_KEY=<key>
+
+# or one local gateway
+UNIFI_API_TYPE=local
+UNIFI_LOCAL_HOST=192.0.2.1
+UNIFI_API_KEY=<key>
+```
+
+The API key lives in the environment. Tool modules follow `UNIFI_API_TYPE`:
+`local` registers the cloud **and** local modules, a cloud type registers only
+the cloud ones.
+
+#### Which console port to point at
+
+`UNIFI_LOCAL_HOST` and `UNIFI_LOCAL_PORT` must address the console's **API**,
+and the port depends on what is running the console. `base_url` is always
+`https://{host}:{port}` — this server never speaks plain HTTP to a controller.
+
+| Deployment | Console API | `UNIFI_LOCAL_PORT` |
+|---|---|---|
+| UniFi OS appliance (Dream Machine, Cloud Key) | `https://<console>/` | `443` (the default) |
+| UniFi OS Server 5.1.15 or later (Linux) | `https://<host>:11443/` | `11443` |
+| UniFi OS Server before 5.1.15 | `https://<host>:8443/` | `8443` |
+| Legacy self-hosted Network Application Server | `https://<host>:8443/` | `8443` — **caveat below** |
+
+**Caveat on the legacy row.** The port is the Network Application Server's
+real console port, but this server's request paths target UniFi OS:
+`/proxy/network/...`, the v2 routes and the Integration API, all built by
+`Settings.get_integration_path()` and `UniFiClient._translate_endpoint()`.
+Interoperability with a classic standalone server is **unverified** — the
+`X-API-KEY` authentication and those path families were designed against UniFi
+OS. A 401/403 or a TLS failure against a classic server does not establish
+that an endpoint is absent; keep capability unknown and see
+`docs/NETWORK_11_COMPATIBILITY.md`.
+
+Ports that are **not** the API, and will not work if you point at them:
+
+- **8444** — the captive/secure portal. Ubiquiti's self-hosting guide states
+  that captive portals are served on `8444`, changed from `8843` on the Network
+  Server.
+- **11084** — an internal port. UniFi OS Server 5.1.15 restricted it to
+  loopback access on Linux, so it does not answer from another host at all.
+- **8080** — device inform ("Device and application communication"), not the
+  console API.
+- **8843** — hotspot portal redirection (HTTPS) on the Network Server.
+
+Two related notes:
+
+- **8443 was removed as an external port by UniFi OS Server 5.1.15** ("Removed
+  unused external port 8443"), which is why a current UniFi OS Server needs
+  `11443`. Ubiquiti's Required Ports Reference still lists `8443` as
+  "Application GUI/API (on UniFi Console)", because that table covers UniFi
+  deployments generally, including the legacy Network Application Server and
+  UniFi OS appliances.
+- **Port 28082** is separate and not needed for this server: it carries
+  device packet capture and support-file downloads, so the *devices* must
+  reach it, not the MCP server.
+
+**TLS to a UniFi OS console needs two settings, not one.** The console
+presents its own certificate, which names `unifi.local` rather than the
+console's address. `UNIFI_LOCAL_CA_FILE` establishes **trust** (the console's
+CA); `UNIFI_LOCAL_TLS_SERVER_NAME` sets the **name that is checked** (and
+sent as SNI). They are not alternatives — `src/api/tls.py` keeps certificate
+verification and name verification both on — so connecting to a self-signed
+console by IP needs **both**:
+
+```env
+UNIFI_LOCAL_CA_FILE=/path/to/unifi-console-ca.pem
+UNIFI_LOCAL_TLS_SERVER_NAME=unifi.local
+```
+
+Setting only the name does not establish trust, and setting only the CA file
+leaves the hostname mismatch in place. See `UNIFI_LOCAL_VERIFY_SSL` above.
+
+### 2. Several controllers, from Postgres (fleet mode)
+
+Set `DATABASE_URL` and `UNIFI_FLEET_CREDENTIAL_KEY`, run
+`python -m src.fleet.cli migrate`, then register each controller. Any mix of
+local gateways and cloud controllers is allowed, each with **its own API key,
+stored encrypted in the database** — not in the environment:
+
+```python
+# A local gateway, with its own key
+await mcp.call_tool("register_controller", {
+    "name": "hq", "api_type": "local", "local_host": "192.0.2.1",
+    "api_key": "<hq-key>", "labels": {"region": "west"}, "confirm": True,
+})
+
+# Another local gateway
+await mcp.call_tool("register_controller", {
+    "name": "branch-017", "api_type": "local", "local_host": "192.0.2.17",
+    "api_key": "<branch-key>", "confirm": True,
+})
+
+# A cloud controller sharing one Site Manager key
+await mcp.call_tool("register_cloud_account", {
+    "name": "corp", "api_key": "<cloud-key>", "confirm": True,
+})
+await mcp.call_tool("register_controller", {
+    "name": "cloud-east", "api_type": "cloud-ea",
+    "cloud_account": "corp", "confirm": True,
+})
+```
+
+Each key is stored in the `credentials` table as a Fernet ciphertext, encrypted
+with `UNIFI_FLEET_CREDENTIAL_KEY`; `list_controllers` never returns a
+credential, and `rotate_fleet_credentials` re-encrypts every stored key under a
+new one. Calls are routed per call with `controller=<name>`, per session with
+`select_controller`, or to the registry default. See `MULTI_CONTROLLER.md`.
+
+### 3. Mixed cloud and local, in one server
+
+Fleet mode routes to controllers of any type, but the **tool modules** are
+chosen once at start-up from the base `UNIFI_API_TYPE`. On a cloud-typed
+server the local-only modules (firewall zones and policies, MAC tags,
+switching, QoS, RADIUS, Protect, topology and the rest) are therefore never
+registered, so a registered local gateway is routable while most of its tools
+do not exist.
+
+Set `UNIFI_MIXED_MODE=true` to register the union instead:
+
+```env
+UNIFI_API_TYPE=cloud-ea          # the base stays cloud-shaped
+UNIFI_MIXED_MODE=true            # expose cloud AND local tools
+UNIFI_API_KEY=<cloud-key>
+DATABASE_URL=postgresql://...    # the gateways come from the registry
+UNIFI_FLEET_CREDENTIAL_KEY=<key>
+```
+
+With it:
+
+- the cloud and local tool modules are both registered, so a call routed to a
+  cloud controller reaches the cloud tools and a call routed to a local gateway
+  reaches the local ones;
+- no base `UNIFI_LOCAL_HOST` is needed — the gateways come from the registry;
+- `UNIFI_PROFILE` still narrows the union, so `UNIFI_PROFILE=protect` in mixed
+  mode exposes the Protect modules only;
+- the start-up log names the mode and the module count, so the exposed surface
+  is visible rather than inferred.
+
+Mixed mode widens the **tool** surface only. MCP resources are not routed —
+they take no `controller` argument and are built from the process-wide
+settings — so they stay gated on the base `UNIFI_API_TYPE`: a cloud base
+exposes no local resources even with mixed mode on. Read a specific gateway
+with a tool and `controller=<name>` instead.
+
+Mixed mode changes **which tools exist**, never which controller a call reaches
+or what a role may do: routing, the risk tiers, `UNIFI_READ_ONLY`,
+`UNIFI_DRY_RUN` and the audit trail are unchanged.
+
+### Limitations
+
+- **A tool must be registered to be reachable.** A module outside the
+  registered set cannot be called on any controller, whatever its type. This is
+  what `UNIFI_MIXED_MODE` exists to fix.
+- **MCP resources always read the default controller.** The `sites://` family
+  and friends take no `controller` argument; use the tools for a specific
+  controller. Because they are built from the process-wide settings and cannot
+  be routed, they stay gated on the base `UNIFI_API_TYPE` — mixed mode does not
+  expose local resources on a cloud base.
+- **Tool modules are process-wide.** A cloud-only call routed to a cloud
+  controller still fails on a local-only endpoint, and the reverse, because the
+  endpoint does not exist on that backend — mixed mode registers both sets, it
+  does not make an endpoint appear on a controller that lacks it.
+- **One API type per registered controller.** A controller entry is `local`,
+  `cloud-ea` or `cloud-v1`; to reach the same hardware both ways, register it
+  twice under different names.
 
 ## Performance Tracking
 
@@ -590,13 +779,77 @@ python -m src.fleet.cli tokens revoke --name first-admin
 
 ### Fleet-Wide Reads
 
-Available when `DATABASE_URL` is set. All four are `read` tier, from the module `fleet` (so `deny_modules: ["fleet"]` removes them), take no `controller` argument, and cover only the controllers inside the caller's `controller_labels` scope. Naming a controller that is unknown, disabled or out of scope is refused without saying which.
+Available when `DATABASE_URL` is set. All six are `read` tier, from the module `fleet` (so `deny_modules: ["fleet"]` removes them), take no `controller` argument, and cover only the controllers inside the caller's `controller_labels` scope. Naming a controller that is unknown, disabled or out of scope is refused without saying which.
 
-`fleet_health`, `fleet_sites` and `fleet_inventory` answer from the worker's snapshots (`python -m src.worker`, see `MULTI_CONTROLLER.md`) with one database query and no controller calls; every entry says how many seconds old it is. Without a running worker they report `unknown` health and no sites or devices.
+`fleet_health`, `fleet_sites` and `fleet_inventory` answer from the worker's snapshots (`python -m src.worker`, see `MULTI_CONTROLLER.md`) with one database query and no controller calls; `fleet_compare_versions` and `fleet_compare_sites` also read those snapshots but return comparison summaries without per-entry age fields. Without a running worker, these snapshot tools return unknown health or no sites/devices as applicable.
 
 #### `fleet_health`
 
 Each enabled controller's last health check: `ok`, `degraded` (failing), `down` (`UNIFI_FLEET_WORKER_DOWN_AFTER` failures in a row) or `unknown` (never checked), the failure detail, `capabilities` (`network_version` on local controllers), and ages. An entry is `stale` when its last check is more than three health intervals old. Also returns a count per state.
+
+**Network 11 / UniFi OS 6 platform compatibility.** A controller with a USG gateway anywhere in its synced device inventory carries a `platform_compat` field: `{"network_11_capable": false, "reason": "..."}`. USG support ends at Network 10.6, so that site has no Network 11 target at all (DEVELOPMENT_PLAN.md §4 Phase 8, Fix 6). `platform_compat` is **absent** — not `null`, not `true` — on every other controller, including cloud controllers (the worker never inventories them) and any local controller the worker has not yet synced; absence means "no USG-gating signal found", not an affirmative "compatible" result. There is no corresponding field for the other platform break (a classic, self-hosted Network Application Server): the Integration API's `/v1/info` has no host-type field, so it cannot be auto-detected — label that controller instead (e.g. `deployment=classic-server`) and filter `fleet_health`/`fleet_sites` on the `labels` parameter. See `docs/NETWORK_11_COMPATIBILITY.md` for the full compatibility matrix.
+
+**Labelling a classic-server controller.** The convention is
+`deployment=classic-server`. Set it when registering the controller, or change
+it later with `update_controller`; both take a `labels` mapping that
+**replaces** the controller's labels wholesale, so pass the whole set you want
+to keep, not just the new key.
+
+A credential is required: `register_controller` refuses a call unless
+**exactly one** of `api_key` and `cloud_account` is given, and it does not
+fall back to the server's own configured key.
+
+```python
+# on registration - api_key is required, exactly one of api_key / cloud_account
+await mcp.call_tool(
+    "register_controller",
+    {"name": "lab-1", "api_type": "local", "local_host": "10.0.0.5",
+     "api_key": "<console-api-key>",
+     "labels": {"deployment": "classic-server", "region": "west"},
+     "confirm": True},
+)
+
+# on an existing controller - labels only, no credential needed
+await mcp.call_tool(
+    "update_controller",
+    {"name": "lab-1", "labels": {"deployment": "classic-server"}, "confirm": True},
+)
+```
+
+Then filter on it. `fleet_health` and `fleet_sites` both take a `labels`
+mapping and match a controller only when it carries **all** of the given
+labels, and `fleet_health` echoes each controller's labels in its
+`controllers` entry, so the label is visible in the output as well as usable
+as a filter.
+
+```python
+await mcp.call_tool("fleet_health", {"labels": {"deployment": "classic-server"}})
+await mcp.call_tool("fleet_sites", {"labels": {"deployment": "classic-server"}})
+```
+
+A label is operator-provided metadata: it records that you know the deployment
+type. It is not proof that the server interoperates with a classic host, and a
+failed 401/403 or TLS connection does not establish that an endpoint is absent
+— keep capability unknown.
+
+```json
+{
+  "controllers": [
+    {
+      "name": "branch-office",
+      "api_type": "local",
+      "health": "ok",
+      "capabilities": {"network_version": "10.6.21"},
+      "platform_compat": {
+        "network_11_capable": false,
+        "reason": "USG-gated: at least one USG gateway was seen in this controller's device inventory. ..."
+      }
+    }
+  ],
+  "counts": {"ok": 1},
+  "total": 1
+}
+```
 
 **Parameters:** `health` (`ok`, `degraded`, `down` or `unknown`), `labels` (controllers carrying all of these)
 
@@ -621,6 +874,55 @@ Devices across the fleet (local controllers; the worker does not inventory cloud
      "synced_seconds_ago": 412.7}
   ],
   "total": 1, "offset": 0, "by_model": {"UDM-Pro": 1}
+}
+```
+
+#### `fleet_compare_versions`
+
+Compare firmware versions for one model across controllers. Returns the set of versions seen, the newest version, per-controller counts and versions, and a `behind` flag for each controller that does not have the newest version. Devices with no recorded version are not considered behind. Each model and controller entry also reports the age of the oldest inventory snapshot it used and a `stale` flag when that age exceeds three health-check intervals.
+
+**Parameters:** `model` (substring, case-insensitive), `controllers`, `labels`
+
+```json
+// fleet_compare_versions(model="U7PRO")
+{
+  "models": {
+    "U7PRO": {
+      "versions": ["8.0.10", "7.6.1"],
+      "newest": "8.0.10",
+      "controllers": {
+        "hq": {"count": 2, "versions": ["8.0.10", "7.6.1"], "behind": false, "synced_seconds_ago": 120, "stale": false},
+        "branch": {"count": 1, "versions": ["7.6.1"], "behind": true, "synced_seconds_ago": 95, "stale": false}
+      },
+      "data_as_of_seconds_ago": 120,
+      "stale": false
+    }
+  },
+  "controllers_compared": ["branch", "hq"],
+  "total_devices": 3
+}
+```
+
+#### `fleet_compare_sites`
+
+Compare site short names across controllers. Returns the sites common to every controller compared, the sites unique to each controller, and the full per-controller site lists. Controllers with no synced sites contribute nothing to the common set. Every site entry includes the age of its snapshot; the response also reports the oldest snapshot age per controller and overall, plus a top-level `stale` flag when the overall age exceeds three health-check intervals.
+
+**Parameters:** `controllers`, `labels`
+
+```json
+// fleet_compare_sites(controllers=["hq", "branch"])
+{
+  "common_sites": ["default"],
+  "unique_sites": {"hq": [], "branch": []},
+  "by_controller": {
+    "hq": [{"site_id": "s-hq", "short_name": "default", "name": "Head office", "synced_seconds_ago": 120, "stale": false}],
+    "branch": [{"site_id": "s-br", "short_name": "default", "name": "Branch", "synced_seconds_ago": 95, "stale": false}]
+  },
+  "controller_sync_age": {"hq": 120, "branch": 95},
+  "data_as_of_seconds_ago": 120,
+  "stale": false,
+  "controllers_compared": ["branch", "hq"],
+  "total_sites": 2
 }
 ```
 
@@ -773,15 +1075,37 @@ viewers = await mcp.call_tool("list_protect_viewers", {})
 - `get_protect_event_messages(limit=None, offset=None)` compatibility alias
 - `get_protect_subscribe_devices(limit=None, offset=None)` compatibility alias
 - `get_protect_device_updates(limit=None, offset=None)` compatibility alias
+- `list_protect_model_updates(model_keys, duration_seconds=5.0, limit=None, offset=None)` opens the Protect 7.4.96 `/v1/subscribe/updates` WebSocket on a directly reachable local console, samples pushed create/update/remove envelopes for up to 30 seconds, and returns `elapsedMs` plus `stopReason`. The UniFi Cloud Connector does not support WebSocket upgrades; this tool fails explicitly in cloud modes and never falls back to HTTP polling.
 - `send_protect_alarm_webhook(webhook_id, payload=None)`: `webhook_id` is the alarm's webhook trigger ID, one path segment of letters, digits, `.`, `_`, `~`, `:` and `-`
 
 ```python
 events = await mcp.call_tool("list_protect_events", {})
+updates = await mcp.call_tool(
+    "list_protect_model_updates",
+    {"model_keys": ["camera", "event"], "duration_seconds": 5, "limit": 100},
+)
 webhook = await mcp.call_tool(
     "send_protect_alarm_webhook",
     {"webhook_id": "webhook-1", "payload": {"event": "manual-trigger"}, "confirm": True},
 )
 ```
+
+`list_protect_model_updates` is mock- and protocol-tested against the pinned Protect 7.4.96 specification, including a real local HTTP 101 WebSocket upgrade in the client tests. It still needs verification against a live Protect 7.4.96 console.
+
+#### Protect 7.4.96 external alarm and speaker actions
+
+- `list_protect_external_arm_profiles`, `get_protect_external_arm_profile`
+- `create_protect_external_arm_profile`, `update_protect_external_arm_profile`, `delete_protect_external_arm_profile`
+- `arm_protect_external_arm_profile`, `disarm_protect_external_arm_profile`
+- `stop_protect_speaker_siren(speaker_id)`
+
+The mutating tools require `confirm=True` and support `dry_run`. Successful endpoints that return HTTP 204 or another empty success body are normalized to `{}` by `ProtectClient`; the delete and stop-siren tools therefore report success instead of a JSON decode failure. These Protect 7.4.96 operations are mock-tested against the pinned specification and need live-controller verification.
+
+**Protect 7.4.110 PINs.** `create_protect_external_arm_profile` and `update_protect_external_arm_profile` accept `pin_codes` — a list of up to 50 `{"title", "code"}` entries, each `code` exactly four digits and unique, each `title` 1-100 characters and unique ignoring case — and the deprecated single `pin_code` (4-6 digits) alongside it. The two cannot be sent together. On update, omitting both keeps the profile's PINs, and `pin_codes=[]` clears them. PIN values are write-only: they are redacted from dry-run previews and audit records, a refusal never echoes the submitted value, and no PIN-bearing key (`pin`, `pin_code`, `pin_codes`, …) is ever returned. Profiles now also return the 7.4.110 read booleans `arms_without_pin` and `skips_pin_lockout`. These are mock-tested against `scripts/protect-api-spec-v7.4.110.json` and not live-verified.
+
+`list_protect_external_arm_profiles` applies `limit` and `offset` **locally**. The pinned specification defines `/v1/external/arm-profiles` with no query parameters and a bare-array response, so the console applies no server-side window and query parameters sent to it are ignored; the tool therefore requests the whole collection and pages it itself. `totalCount` reports the size of the whole collection and `count` the size of the returned page.
+
+External arm profile IDs are validated as a single path segment before interpolation, so a value containing `/`, `..`, a space or a query character is rejected instead of retargeting the request.
 
 #### Still planned / not yet exposed
 
@@ -923,6 +1247,56 @@ result = await mcp.call_tool("search_devices", {
 })
 ```
 
+#### `list_pending_devices`
+
+List devices on a site that are waiting to be adopted.
+
+**Parameters:**
+
+- `site_id` (string, required): Site identifier
+- `limit` (integer, optional): Maximum number of devices to return
+- `offset` (integer, optional): Number of devices to skip
+
+**Returns:**
+Array of device objects in the legacy shape (`mac`, `ip`, integer `state`),
+one per device the controller reports with `adopted: false`. The Integration
+v1 API has no pending-devices route, so this reads the legacy `stat/device`
+endpoint and filters it.
+
+The controller assigns a device its `_id` when it adopts it, so **a pending
+device has `id: null`**. Key a pending device by its `mac`, which is the
+identifier `adopt_device` takes. Do not pass `id` to any device tool for a
+pending record.
+
+**Example:**
+
+```python
+result = await mcp.call_tool("list_pending_devices", {
+    "site_id": "default"
+})
+```
+
+**Response:**
+
+```json
+[
+  {
+    "id": null,
+    "name": null,
+    "model": "U7PG2",
+    "type": "uap",
+    "mac": "74:83:c2:aa:bb:cc",
+    "ip": "192.168.2.57",
+    "state": 1,
+    "adopted": false,
+    "version": "6.6.77.15402"
+  }
+]
+```
+
+Fields the controller does not report for an unadopted device come back as
+`null`; the response above omits the remaining optional fields for brevity.
+
 ### Client Management Tools
 
 #### `get_client_details`
@@ -1037,6 +1411,103 @@ Array of matching client objects.
 result = await mcp.call_tool("search_clients", {
     "site_id": "default",
     "query": "laptop"
+})
+```
+
+### Matter and Thread Tools
+
+Read the Matter and Thread inventory behind Network 11's Settings > Matter
+page. These are local-only reads: no published UniFi contract exposes a
+Matter or Thread path, so they use the private v2 API through the local
+gateway proxy and raise `NotImplementedError` in cloud API mode.
+
+A controller older than Network 11 has no Matter or Thread route and answers
+404. That is reported as `supported: false` rather than an empty list, so a
+caller can tell "no Matter devices" from "this controller has no Matter
+support". A 404 caused by an unknown site id raises instead.
+
+Evidence and limits are recorded in
+`docs/research/matter-thread-network-11-discovery.md`. A node's Matter
+pairing code (`setupCode`) is never returned.
+
+#### `list_thread_networks`
+
+List the Thread networks a site detects. A site reports its own networks and
+may also detect a neighbouring one it does not control, so a result with no
+border routers is normal. Border-router identification internals
+(`fingerprint`, `host`, `domainName`, `stateBitmap`, `sequenceNumber`,
+`backboneRouterPort`) are not surfaced, and Matter fabric identifiers are
+reduced to `fabric_count`.
+
+**Parameters:**
+
+- `site_id` (string, required): Site identifier
+
+**Returns:** `{"supported": bool, "count": int, "thread_networks": [...]}`
+where each network carries `network_name`, `extended_pan_id`, `channel`,
+`controller`, `thread_version`, `device_count`, `fabric_count` and
+`border_routers`.
+
+**Example:**
+
+```python
+result = await mcp.call_tool("list_thread_networks", {
+    "site_id": "default"
+})
+```
+
+#### `list_matter_nodes`
+
+List the site's Matter nodes and their commissioning state. `status` is one
+of `QUEUED`, `COMMISSIONING`, `PROVISIONING`, `COMMISSIONED`, `FAILED`,
+`UNVERIFIED` or `REMOVED`; an unrecognised state from a newer controller is
+passed through rather than rejected. Join `thread_client_id` to a
+`MATTER_THREAD` record from `list_matter_thread_clients` for the node's
+network identity.
+
+**Parameters:**
+
+- `site_id` (string, required): Site identifier
+
+**Returns:** `{"supported": bool, "count": int, "matter_nodes": [...]}` where
+each node carries `node_id`, `name`, `status`, `online`, `device_type_name`,
+`vendor_name`, `product_name`, `model`, `software_version_string`,
+`thread_client_id`, `last_online_at` and `error_code`.
+
+**Example:**
+
+```python
+result = await mcp.call_tool("list_matter_nodes", {
+    "site_id": "default"
+})
+```
+
+#### `list_matter_thread_clients`
+
+List the site's Matter/Thread devices from the active-client inventory —
+the client-side view of the devices `list_matter_nodes` reports from the
+Matter service. Unlike the Matter and Thread routes, this route predates
+Network 11, so an empty result means "no Matter/Thread clients" and
+`supported` is always `true`.
+
+Records are projected through an allowlist; the controller's active-client
+record also carries fields such as `fingerprint` and `ip`, which are not
+republished.
+
+**Parameters:**
+
+- `site_id` (string, required): Site identifier
+
+**Returns:** `{"supported": bool, "count": int, "clients": [...]}` where each
+client carries `id`, `client_id`, `type`, `mac`, `name`, `display_name`,
+`network_name`, `thread_version`, `uplink_mac`, `last_seen`, `is_guest` and
+`blocked`.
+
+**Example:**
+
+```python
+result = await mcp.call_tool("list_matter_thread_clients", {
+    "site_id": "default"
 })
 ```
 
@@ -1630,6 +2101,48 @@ result = await mcp.call_tool("get_site_statistics", {
 
 The Site Manager API (`api.ui.com/v1/`) provides cloud-based multi-site management, ISP metrics monitoring, SD-WAN configuration, and host management capabilities.
 
+#### Site health and internet metrics
+
+`get_site_health_summary(site_id=None)` reads the documented `GET /v1/sites`
+pages. It returns one summary for a supplied site ID, or a list for all sites.
+Device and client counts and WAN uptime come from `statistics` when present.
+The returned `status` describes device availability from offline device counts
+only: `down` when every known gateway is offline, `degraded` when another device
+is offline, `healthy` when known devices are online, and `unknown` when counts
+are insufficient. `status_source=device_counts` and `status_reason` show the
+rule used. `reported_internet_issue_count` and
+`reported_internet_issue_types` expose Site Manager issue entries separately;
+their presence alone does not establish a current internet fault. Absent
+numbers are `null`.
+
+`get_internet_health(site_id=None)` reads the latest interval from documented
+`GET /v1/isp-metrics/5m?duration=24h`. It returns one entry for a supplied
+site ID, or a list for the sites in the metrics response. It does not initiate
+a speed test. `last_reported` identifies the metric interval; `last_tested`
+remains `null`. Zero or missing upload/download values are `null`, not a
+measured zero connection speed.
+
+`get_cross_site_statistics()` totals available site counts and marks
+`totals_complete=false` when any site lacks them. `compare_site_performance()`
+combines the site summaries and ISP metrics; sites without reported uptime are
+not ranked. Its `health_status` has the same device availability meaning and
+includes `health_status_source`, `health_status_reason`, and reported issue
+fields. Both use the documented endpoints above.
+
+The Site Manager API is versioned separately from the UniFi Network application.
+The official Site Manager v1.0.0 schema says the `statistics` structure varies
+with the Network version. In particular, a Network 11 statistics-engine change
+can leave older history endpoints empty. These tools report missing values as
+unknown rather than treating an empty history or zero ISP speed fields as a
+failed connection. See [Network 11 compatibility](docs/NETWORK_11_COMPATIBILITY.md).
+
+```python
+await mcp.call_tool("get_site_health_summary", {"site_id": "site-12345"})
+await mcp.call_tool("get_internet_health", {"site_id": "site-12345"})
+await mcp.call_tool("get_cross_site_statistics", {})
+await mcp.call_tool("compare_site_performance", {})
+```
+
 #### `get_isp_metrics`
 
 Get ISP (WAN) metrics for the sites on the UI account. Calls
@@ -1719,7 +2232,7 @@ List all SD-WAN configurations on the account (`GET /v1/sd-wan-configs`).
 **Parameters:** None
 
 **Returns:**
-List of configurations, each with `id`, `name` and `type` (`sdwan-hbsp`).
+List of `{id, name, type}` summaries from `GET https://api.ui.com/v1/sd-wan-configs`. The v1.0.0 SD-WAN list has no pagination parameters. An empty list is different from a 404/401/403/error, which is not converted to empty success.
 
 **Example:**
 
@@ -1731,7 +2244,7 @@ result = await mcp.call_tool("list_sdwan_configs", {})
 
 ```json
 [
-  {"id": "sdwan-001", "name": "Primary Hub-Spoke", "type": "sdwan-hbsp"}
+  {"id": "9304163b-680d-4de8-a7a0-7617e328911d", "name": "SD-WAN test", "type": "sdwan-hbsp"}
 ]
 ```
 
@@ -1744,10 +2257,7 @@ Get one SD-WAN configuration (`GET /v1/sd-wan-configs/{id}`).
 - `config_id` (string, required): Configuration identifier
 
 **Returns:**
-The configuration: `id`, `name`, `type`, `variant` (`distributed`,
-`failover`, `single`), `settings`, `hubs[]` and `spokes[]` (each with
-`id`, `hostId`, `siteId`, `networkIds`, `routes`, `primaryWan`,
-`wanFailover`).
+Detailed upstream `data` object from `GET /v1/sd-wan-configs/{id}`: `id`, `name`, `type`, `variant`, `settings`, `hubs`, `spokes` and unrecognized fields are preserved. This is not a typed Site Manager destination/performance-policy resource. A null/malformed detail response is an error, not a fabricated config.
 
 **Example:**
 
@@ -1767,8 +2277,7 @@ Get SD-WAN configuration deployment status
 - `config_id` (string, required): Configuration identifier
 
 **Returns:**
-The status: `id`, `fingerprint`, `updatedAt` and `hubs[]` with per-hub
-progress and errors.
+The upstream `data` object from `GET /v1/sd-wan-configs/{id}/status`, including generation/apply states, per-hub/spoke warnings/errors, WAN state and connection/tunnel records. The documented `generateStatus` values are `OK`, `GENERATING`, `GENERATE_FAILED`; site `applyStatus` values are `ok`, `creating`, `updating`, `removing`, `createFailed`, `updateFailed`, `removeFailed`. Deployment/apply state is not a tunnel-health inference. Null/malformed known status fields are errors; unknown extension fields are preserved. This read-only Site Manager surface requires `UNIFI_SITE_MANAGER_ENABLED=true` and a valid cloud API key; it is registered with the `site_manager` module in full and `system` profiles across local/cloud modes, subject to RBAC and fleet routing. It is not a standalone controller endpoint.
 
 **Example:**
 
@@ -1782,10 +2291,13 @@ result = await mcp.call_tool("get_sdwan_config_status", {
 
 ```json
 {
-  "id": "sdwan-001",
-  "fingerprint": "a1b2c3",
-  "updatedAt": 1771243800000,
-  "hubs": []
+  "id": "",
+  "fingerprint": "example-fingerprint",
+  "generateStatus": "OK",
+  "errors": [],
+  "warnings": [],
+  "hubs": [{"siteId": "site-hub", "applyStatus": "ok", "primaryWanStatus": {"latency": 1, "internetIssues": []}}],
+  "spokes": [{"siteId": "site-spoke", "applyStatus": "ok", "connections": [{"hubId": "hub-1", "tunnels": [{"spokeWanId": "WAN", "hubWanId": "WAN", "status": "connected"}]}]}]
 }
 ```
 
@@ -2389,7 +2901,120 @@ Verified against the spec and mocks only.
 **Parameters:** `site_id`, `client_id` (MAC or client UUID), **`confirm`**,
 **`dry_run`**
 
-### Error Handling
+#### `bulk_client_action`
+
+Apply one action to several clients at once, reporting each client
+separately. `action` is one of `block`, `unblock`, `reconnect`, `forget`.
+
+**Parameters:** `site_id`, `client_macs` (list, max 100), `action`,
+**`confirm`**, **`dry_run`**
+
+**How the batch is issued.** The controller's `cmd/stamgr` route takes a
+`macs` list, so `block`, `unblock` and `forget` send **one** request for all
+the clients and the console answers with one record per client.
+`reconnect` is the exception: `kick-sta` reads only the singular `mac`
+field — with a list or with no `mac` at all it answers HTTP 500 — so a
+reconnect is issued one request per client. The result reports
+`batch_request` so the caller knows which happened.
+
+**Unknown MACs are reported and left alone.** The controller does not
+validate them: `block-sta` on a MAC the site has never seen **creates** a
+blocked client record. Every requested MAC is therefore checked against the
+site inventory first, and only the known ones are sent. The result lists
+each client with `status` (`ok`, `not_found`, `failed` or `no_result`),
+plus the `applied` / `failed` / `not_found` counts.
+
+**Result:** `success`, `action`, `command`, `batch_request`, `requested`,
+`applied`, `failed`, `not_found`, `results[]` (one entry per requested
+client, with `mac`, `status` and `blocked`).
+
+#### `list_client_connection_events`
+
+List client connection and disconnection events — who joined the network
+and who left, with the access point, WLAN, channel and signal they used.
+
+**Parameters:** `site_id`, `event_type` (`all` / `connected` /
+`disconnected`), `client_mac` (optional), `hours` (1-720, default 24),
+`limit` (1-1000, default 100), `page_size` (1-1000, default 500)
+
+**Where the events live.** The controller's `stat/alarm` route answers
+**404** on Network 10.x — that route does not exist there. Client
+connection events are in the v2 system log instead, under `type:
+CLIENT_CONNECTION` and `category: CLIENT_DEVICES`, with the direction in
+the row `key` (`CLIENT_CONNECTED_WIRELESS_2` /
+`CLIENT_DISCONNECTED_WIRELESS_2`).
+
+**The console ignores its own filter object.** Filtering the system-log
+request by `category`, `type` or `key` each returned the same unfiltered
+page, so the selection is done on the rows the console returns.
+Pagination does work, so the window is pulled page by page until enough
+matching events are found.
+
+**Result:** `events[]` (newest first), `count`, `scanned_rows`,
+`pages_fetched`, `window_hours`, `event_type`, `truncated`, and a `note`
+recording both console behaviours. Each event carries `event`, `timestamp`,
+`client_mac`, `client_name`, `client_hostname`, `client_ip`, `device_mac`,
+`device_name`, `device_model`, `device_version`, `wlan`, `network`,
+`channel`, `signal_strength`, `auth_method`, `data_up`, `data_down` and
+`duration`.
+
+### MCP Prompts
+
+The server exposes eight parameterised UniFi operational workflows through
+the standard MCP prompts interface. A client discovers them with
+`prompts/list` and retrieves a rendered workflow brief with `prompts/get`.
+
+| Prompt | Purpose |
+|---|---|
+| `network_health_check` | Read-only site health assessment across devices, clients, connectivity, WAN and events |
+| `troubleshoot_client_connectivity` | Investigate one client across association, addressing, VLAN, DHCP/DNS, signal, roaming and reachability |
+| `troubleshoot_wifi_performance` | Analyse RF, channel, utilisation, client-distribution and roaming evidence |
+| `investigate_device` | Read-only investigation of one device using inventory, status, topology, port and event evidence |
+| `review_firewall_policy` | Read-only review of the firewall, zone, ACL and related configuration |
+| `plan_network_change` | Produce a proposed change plan: scope, dependencies, risks, tool calls, dry run, validation, rollback, approval |
+| `protect_health_check` | Read-only Protect health assessment from configuration and event metadata |
+| `fleet_health_summary` | Summarise health across the authorised controllers, within a bounded investigation budget |
+
+**Availability.** A workflow is advertised only when the tools it needs are
+registered on this server, so the prompt list follows the API mode, the
+profile and the read-only and dry-run settings. The full catalog, with each
+prompt's arguments and the tools it depends on, is in
+[docs/PROMPTS.md](docs/PROMPTS.md).
+
+**Retrieving a prompt is not running it.** `prompts/get` returns text: a
+scoped brief telling an agent which read tools to call and what to report.
+The agent then calls the tools itself, and the server's role check, the
+`confirm` gate and the audit trail all still apply. Listing and retrieving
+a prompt contacts no controller, runs no tool, reads no secret and starts
+no work.
+
+## A2A Endpoints
+
+On the network transports the server also serves an A2A-style discovery and
+delegation surface, behind the same bearer token as `/mcp`.
+
+| Route | Method | Returns |
+|---|---|---|
+| `/a2a/agent-card` | GET | The agent card, built from the live tool registry |
+| `/.well-known/agent-card.json` | GET | The same card, at the path the A2A specification recommends |
+| `/a2a/discover` | POST | The capability manifest: the card, the per-domain tool inventory, the tool counts |
+| `/a2a/delegate` | POST | Runs a delegated tool call |
+| `/a2a/confirm` | POST | Approves a held call and runs it |
+| `/a2a/audit` | GET | The A2A audit trail. Requires the `admin` role |
+
+The card follows the AgentCard object shape of the A2A specification
+version 0.3.0. The server does not implement the A2A task protocol, so the
+card declares `streaming: false` and `pushNotifications: false`. See
+[A2A.md](A2A.md) for the runbook and
+[docs/AUDIT_A2A_SKILLS.md](docs/AUDIT_A2A_SKILLS.md) for what is and is not
+implemented.
+
+A delegated call runs the registered tool through its own wrapper, so the
+role check, the `confirm` gate, the dry-run behaviour and the audit record
+apply exactly as they do for an MCP client. The caller's permissions come
+from the bearer token's role, never from the request body.
+
+## A2A Error Handling
 
 All mutating tools raise:
 
@@ -2628,6 +3253,216 @@ Delete a port forwarding rule.
 - **`confirm`** (boolean, required): Confirmation flag
 - **`dry_run`** (boolean, optional): Preview without deleting
 
+### Diagnostics and Historical Statistics
+
+#### `get_speed_test_history`
+
+Get historical speed test results for a site, oldest first. Reads the
+`stat/report/archive.speedtest` report.
+
+**Parameters:**
+
+- `site_id` (string, required): Site identifier
+- `hours` (integer, optional): How far back to look (default: 168 = 7 days)
+
+**Returns:** `{"results": [...]}`. An empty history adds `statistics_note`
+(see the note on the statistics reset below).
+
+```json
+{
+  "results": [
+    {
+      "id": "st-1",
+      "download_speed_mbps": 935.0,
+      "upload_speed_mbps": 918.0,
+      "ping_ms": 12,
+      "timestamp": "2026-10-22T03:00:00+00:00"
+    }
+  ]
+}
+```
+
+#### `get_historical_stats`
+
+Read archived time-series statistics from `stat/report/{interval}.{subject}`
+— the only place historical airtime, per-client signal, and gateway counters
+live.
+
+**Parameters:**
+
+- `site_id` (string, required): Site identifier
+- `subject` (string, optional): `site`, `ap`, `user`, or `gw` (default: `ap`)
+- `interval` (string, optional): `5minutes`, `hourly`, `daily`, or `monthly` (default: `hourly`)
+- `hours` (integer, optional): Window ending now, 1-2160 (default: 24)
+- `macs` (string or array, optional): Restrict to specific devices/clients
+- `attrs` (array, optional): Report attributes; defaults per subject, `time` always included
+- `source` (string, optional): Statistics engine, `legacy`, `auto` or `modern` (default: `legacy`).
+  `legacy` reads `stat/report` exactly as before. `auto` reads
+  `GET /proxy/network/v2/api/stats/source` and, when the controller reports
+  `MODERN` and `subject` is `site`, reads the MODERN `wanBySite` series
+  (`rxBytes`/`txBytes`) over the smallest period covering `hours` (HOUR ≤1h,
+  DAY ≤24h, WEEK ≤168h, MONTH ≤720h). Any call the MODERN series cannot honour
+  stays on the legacy archive, and `source_note` on the result says why:
+  subjects with no documented MODERN schema (`ap`, `user`, `gw`), a `macs`
+  filter (the series is site-wide), `attrs` (it projects `rxBytes`/`txBytes`
+  only), windows over 720 hours, non-local API modes, and an Integration API
+  site UUID (the series filter takes the classic site identifier; which one
+  is not settled by any contract, so the UUID is refused rather than
+  translated). A controller without the `stats/source` route (404) counts as
+  LEGACY. `modern` forces the MODERN series and refuses the same calls before
+  any request.
+
+**Returns:** legacy: `{"source": "LEGACY", "samples": [...]}`, oldest first,
+each sample carrying epoch-ms `time`. An empty series adds `statistics_note`
+(below). MODERN: `{"source": "MODERN", "series": {...}}`, where `series` has
+the `get_recent_statistics_series` shape; an empty MODERN series carries
+`statistics_note` too. `interval` does not apply to the
+MODERN engine: its period fixes the bucket width.
+
+**Verification.** On Network 10.6.111, `stats/source` was observed live to
+answer the bare JSON string `"LEGACY"` (2026-11-29). The MODERN answer and the
+series row shape are mock-tested only. Neither the Network v11.0.97
+Integration spec nor any other published contract documents the `stats/*`
+routes, so the MODERN read path is rival-documented and was derived for
+#316. It is not covered by an official spec.
+
+> **The statistics reset note.** UniFi Network 11 replaces the statistics
+> engine and resets historical data, so an empty history immediately after
+> the upgrade is expected — not evidence of an outage or a broken tool
+> (DEVELOPMENT_PLAN.md §4 Phase 8, N3). Every empty response from
+> `get_historical_stats`, `get_speed_test_history`, `get_dpi_statistics`,
+> `list_top_applications` and `get_client_dpi` carries a
+> `statistics_note` field saying so. The field is absent on non-empty
+> responses.
+
+### NetFlow Export and Packet Capture
+
+Direct local-console tools for flow export configuration and gateway packet
+capture. Neither surface exists in the official Network Integration API, so
+both use private Network routes and reject Cloud Connector mode explicitly.
+Routes, verbs and validation ranges below were verified live against Network
+`10.6.111`; see `docs/research/coverage-item-2-netflow-packet-capture.md` for
+the evidence record.
+
+#### `get_netflow_export_config`
+
+Read the site's NetFlow/IPFIX export configuration from
+`GET /proxy/network/api/s/{site}/get/setting/netflow`.
+
+**Parameters:**
+
+- `site_id` (string, required): Network site short name, such as `default`
+
+**Returns:** the controller's NetFlow settings record.
+
+```json
+{
+  "key": "netflow",
+  "enabled": false,
+  "port": 2055,
+  "version": 10,
+  "auto_engine_id_enabled": true,
+  "export_frequency": 5,
+  "refresh_rate": 20,
+  "sampling_mode": "hash",
+  "sampling_rate": 512
+}
+```
+
+#### `update_netflow_export_config`
+
+Update and read back the NetFlow configuration via
+`POST /proxy/network/api/s/{site}/set/setting/netflow`.
+
+> **The controller merges, it does not replace.** A key left out of the
+> payload keeps its stored value, so a field cannot be cleared by omission,
+> and an empty `server` is rejected outright with `api.err.InvalidValue`.
+> The tool therefore does a full read-modify-write and returns `before`,
+> `after` and a `verified` flag from the read-back.
+
+**Parameters:**
+
+- `site_id` (string, required): Network site short name
+- `enabled` (boolean, optional): Whether NetFlow export is on
+- `network_ids` (array, optional): Controller network object IDs to export
+- `server` (string, optional): Collector hostname or IP
+- `port` (integer, optional): Collector port, 1024-65535
+- `version` (integer, optional): `5`, `9`, or `10`
+- `auto_engine_id_enabled` (boolean, optional): Let the controller pick the engine ID
+- `engine_id` (integer, optional): 1-127 for v5, otherwise 1-2147483647
+- `export_frequency` (integer, optional): 1-60
+- `refresh_rate` (integer, optional): 1-2147483647
+- `sampling_mode` (string, optional): `off`, `hash`, `random`, or `deterministic`
+- `sampling_rate` (integer, optional): 2-16383
+- `confirm` (boolean, required to execute)
+- `dry_run` (boolean, optional): Validate and return the proposed change only
+
+**Returns:** `{"site_id", "changed_fields", "before", "after", "verified"}`.
+
+#### `start_gateway_packet_capture`
+
+Start a bounded wired capture on the site gateway via
+`POST /proxy/network/v2/api/site/{site}/pcap-start`. The controller requires
+`mac`, `network_id` and `traffic_type`.
+
+**Parameters:**
+
+- `site_id` (string, required): Network site short name
+- `gateway_mac` (string, required): Gateway MAC address
+- `network_id` (string, required): Controller network object ID to capture
+- `duration_seconds` (integer, optional): 30-300 (default: 60)
+- `confirm` (boolean, required to execute)
+- `dry_run` (boolean, optional)
+
+#### `get_gateway_packet_capture_status`
+
+Read capture progress from
+`GET /proxy/network/v2/api/site/{site}/pcap-status/{mac}`. The controller
+answers with a bare JSON string such as `"NOT_FOUND"` or `"CAPTURING"`,
+which the tool returns verbatim under `controller_response`.
+
+#### `stop_gateway_packet_capture`
+
+Stop a running capture via
+`POST /proxy/network/v2/api/site/{site}/pcap-stop/{mac}`. With nothing
+running the controller answers `api.err.NoRunningPacketCapturing`.
+
+#### `download_gateway_packet_capture`
+
+Download a completed capture from
+`GET /proxy/network/v2/api/site/{site}/pcap-get/{mac}`, or the controller's
+text rendering from the same path with a `/txt` suffix.
+
+Captures contain private traffic, so this is a confirmation-gated write tool:
+only the filename component of `output_path` is honoured, the file lands
+inside `UNIFI_PACKET_CAPTURE_DOWNLOAD_DIR`, the destination is opened without
+following symlinks, and it is written mode `0600`. The tool returns the path,
+byte size and SHA-256 rather than packet contents.
+
+**Parameters:**
+
+- `site_id` (string, required): Network site short name
+- `gateway_mac` (string, required): Gateway MAC address
+- `output_path` (string, required): Destination filename; directory parts are ignored
+- `text_format` (boolean, optional): Request the `/txt` rendering instead
+- `confirm` (boolean, required to execute)
+- `dry_run` (boolean, optional)
+
+> **Verification status.** NetFlow read, write, merge behaviour and validation
+> were exercised live. The complete capture lifecycle was then run live on a
+> local console (Network application `10.6.111`, gateway `udm`): start →
+> `CAPTURING` → `READY_TO_DOWNLOAD` → download, over a 30-second capture of
+> the Home Lab network. The downloaded artefact is a **gzip-compressed tar
+> archive** holding a `br3.pcap` file, which parses as pcap v2.4 / Ethernet
+> with 12,916 packets (cross-checked with `tcpdump`), and the tool's returned
+> SHA-256 matches the file on disk.
+>
+> The `/txt` rendering is the console's own tcpdump-style text dump. It is
+> **content-negotiated**: the console answers `406 Not Acceptable` unless the
+> request asks for `text/plain`, so the tool sends that `Accept` header for
+> the text variant and none for the binary route. The text dump was verified
+> live and carries the same 12,916 packets as the binary capture.
+
 ### DPI (Deep Packet Inspection) Statistics
 
 #### `get_dpi_statistics`
@@ -2643,7 +3478,8 @@ endpoint accepts no time window. `app` and `cat` are the controller's
 numeric catalog ids — translate them with `list_dpi_applications` and
 `list_dpi_categories`. A controller that runs traffic identification
 through the flow engine reports empty lists plus a `note` pointing at
-`get_top_flows` / `get_flow_analytics`.
+`get_top_flows` / `get_flow_analytics`, and the `statistics_note` described
+above.
 
 **Example:**
 
@@ -2701,16 +3537,20 @@ result = await mcp.call_tool("list_top_applications", {
 **Response:**
 
 ```json
-[
-  {
-    "app": 194,
-    "cat": 4,
-    "tx_bytes": 5120000000,
-    "rx_bytes": 10240000000,
-    "total_bytes": 15360000000
-  }
-]
+{
+  "applications": [
+    {
+      "app": 194,
+      "cat": 4,
+      "tx_bytes": 5120000000,
+      "rx_bytes": 10240000000,
+      "total_bytes": 15360000000
+    }
+  ]
+}
 ```
+
+An empty list adds `statistics_note` (see the statistics reset note above).
 
 #### `list_dpi_categories`
 
@@ -2801,6 +3641,9 @@ result = await mcp.call_tool("get_client_dpi", {
 }
 ```
 
+A client with no DPI rows adds `statistics_note` (see the statistics reset
+note above).
+
 ### Traffic Flow Monitoring
 
 Real-time traffic flow monitoring and analysis for UniFi Network 9.0+. Provides comprehensive network visibility, security quick-response capabilities, and advanced analytics.
@@ -2809,25 +3652,41 @@ Real-time traffic flow monitoring and analysis for UniFi Network 9.0+. Provides 
 
 Retrieve traffic flows with optional filtering.
 
+By default the tool returns the 50 most-recent completed flows. Pass `hours` and/or
+`max_flows` to page through a longer window instead (`pageNumber` / `pageSize` with
+`timestampFrom` / `timestampTo` on the v2 endpoint); `source_mac` and `direction` are then also
+sent as server-side pre-filters. The client-side filters apply in both modes.
+
 **Parameters:**
 
 - `site_id` (string, required): Site identifier
+- `source_mac` (string, optional): Filter by source MAC address (case-insensitive)
 - `source_ip` (string, optional): Filter by source IP address
+- `source_zone_name` (string, optional): Filter by source firewall zone name
+- `source_network_name` (string, optional): Filter by source VLAN display name
 - `destination_ip` (string, optional): Filter by destination IP address
-- `protocol` (string, optional): Filter by protocol (tcp/udp/icmp)
-- `application_id` (string, optional): Filter by DPI application ID
-- `time_range` (string, optional): Time range (1h, 6h, 12h, 24h, 7d, 30d) (default: 24h)
-- `limit` (integer, optional): Maximum number of flows to return
-- `offset` (integer, optional): Number of flows to skip
+- `destination_port` (integer, optional): Filter by destination port
+- `destination_zone_name` (string, optional): Filter by destination zone name (useful for `External`)
+- `destination_network_name` (string, optional): Filter by destination VLAN display name
+- `protocol` (string, optional): Filter by protocol (`TCP`, `UDP`, `ICMP`, ...)
+- `action` (string, optional): Filter by firewall action (`allowed`, `blocked`)
+- `direction` (string, optional): Filter by direction (`outgoing`, `incoming`, `local`)
+- `risk` (string, optional): Filter by risk classification
+- `min_bytes` (integer, optional): Only flows with at least this many total bytes
+- `client_name_contains` (string, optional): Substring match against the source client name
+- `limit` (integer, optional): Maximum number of flows to return (after filtering)
+- `hours` (integer, optional): Page through the flows completed in the last `hours` (at least 1)
+- `max_flows` (integer, optional): Upper bound on flows fetched in paged mode, before
+  client-side filtering (1-50000, default 5000)
 
 **Example:**
 
 ```python
 result = await mcp.call_tool("get_traffic_flows", {
     "site_id": "default",
-    "protocol": "tcp",
-    "time_range": "1h",
-    "limit": 100
+    "source_mac": "aa:bb:cc:dd:ee:ff",
+    "direction": "outgoing",
+    "hours": 24
 })
 ```
 
@@ -2888,7 +3747,9 @@ Get comprehensive traffic aggregation for a specific client.
 
 - `site_id` (string, required): Site identifier
 - `client_mac` (string, required): Client MAC address
-- `time_range` (string, optional): Time range (default: 24h)
+- `hours` (integer, optional): Aggregate the flows of the last `hours` instead of the latest-50
+  snapshot (see `get_traffic_flows`)
+- `max_flows` (integer, optional): Upper bound on flows fetched in paged mode (1-50000, default 5000)
 
 **Example:**
 
@@ -2896,7 +3757,7 @@ Get comprehensive traffic aggregation for a specific client.
 result = await mcp.call_tool("get_client_flow_aggregation", {
     "site_id": "default",
     "client_mac": "aa:bb:cc:dd:ee:ff",
-    "time_range": "24h"
+    "hours": 24
 })
 ```
 
@@ -3193,21 +4054,24 @@ result = await mcp.call_tool("get_flow_risks", {
 
 #### `filter_traffic_flows`
 
-Filter flows using complex filter expressions.
+Filter flows with a comma-separated list of `key=value` pairs.
 
 **Parameters:**
 
 - `site_id` (string, required): Site identifier
-- `filter_expression` (string, required): Filter expression (e.g., "bytes > 1000000 AND protocol = 'tcp'")
-- `time_range` (string, optional): Time range (default: 24h)
+- `filter_expression` (string, required): Comma-separated `key=value` pairs using the filter
+  parameters of `get_traffic_flows` (e.g. `"protocol=TCP,destination_zone_name=External,min_bytes=1000"`)
 - `limit` (integer, optional): Maximum number of flows
+- `hours` (integer, optional): Page through the flows of the last `hours` (see `get_traffic_flows`)
+- `max_flows` (integer, optional): Upper bound on flows fetched in paged mode (1-50000, default 5000)
 
 **Example:**
 
 ```python
 result = await mcp.call_tool("filter_traffic_flows", {
     "site_id": "default",
-    "filter_expression": "bytes > 10000000 AND protocol = 'tcp'",
+    "filter_expression": "protocol=TCP,min_bytes=10000000",
+    "hours": 6,
     "limit": 100
 })
 ```
@@ -3225,6 +4089,49 @@ result = await mcp.call_tool("filter_traffic_flows", {
 ### Network Topology
 
 Retrieve and visualize your complete network topology including devices, clients, and their interconnections.
+
+#### Bounded inventory evidence (EV-03)
+
+`collect_inventory_topology(site_id, max_records=50, max_pages=2,
+timeout_seconds=20)` is a read-only MCP tool for the single environment-backed
+local controller (default and devices profiles). It is unavailable in cloud,
+fleet and mixed modes; no `controller_id` or arbitrary endpoint argument is
+accepted. Values are restricted to 1–100 records/page, 1–5 pages/section,
+and 1–30 seconds for both sections combined. A final full page is reported
+as truncated because the next page was not fetched. The tool resolves the
+site on the configured controller and reads only Integration API device and
+client lists, with at most two simultaneous requests. The deadline also covers
+authentication and site resolution; if either expires the call fails without
+an inventory response. In-flight reads are cancelled and drained before client
+closure. A slow or cancellation-resistant upstream may extend elapsed time
+beyond the budget; a slow drain fails closed instead of returning late
+evidence. This is a cooperative deadline, not a hard real-time guarantee.
+An authorization error aborts the entire call. No
+write, scan or background job occurs.
+
+```python
+evidence = await mcp.call_tool("collect_inventory_topology", {
+    "site_id": "default", "max_records": 25, "max_pages": 2,
+    "timeout_seconds": 15,
+})
+```
+
+The JSON-compatible result has `schema_version: "1"`, `scope.site_id`,
+`collection_started_at`, `collection_completed_at`, `freshness: "unknown"`,
+`completeness`, per-section `source: "integration.v1"` and `status`/`count`/
+`pages`/`truncated`/`reason`, allowlisted `data.devices` (`id`, coarse
+`state`) and `data.clients` (ephemeral `ref` only), `relationships`
+(`source`, `target`, `kind: "uplink"`, `basis: "observed"`), `warnings`,
+and `redaction`. Device `id` and client `ref` are ephemeral per-collection
+references, not stable lookup identifiers; use only to join links in this
+result. A device-list row lacking an identity is retained under an ephemeral
+reference but marks that section partial (`missing_identity`); no link to it
+is asserted. Client names, MAC/IP addresses and raw API payloads are excluded.
+Source observation timestamps are `null` unless verifiable;
+collection time does not establish freshness. `empty` means a successful
+empty list, not a failed fetch. The two lists are not an atomic snapshot.
+Unsupported, unavailable, failed, partial and truncated results are distinct.
+Existing `unifi://` resource URIs and string outputs remain unchanged.
 
 **Available Tools:**
 
@@ -3539,6 +4446,39 @@ configured). A payload does not say which controller sent it, so the cached
 reads of every controller are cleared. Custom handlers can be registered with
 `receiver.register_handler(event_type, handler)`.
 
+#### Redis webhook event bus
+
+When Redis is configured (`REDIS_URL` or `REDIS_HOST`), every verified webhook
+event is also published to the pub/sub channel `unifi:webhooks:v1:events` after
+local handlers run. Other replicas and workers can subscribe to the channel to
+react to events without each process receiving the HTTP callback directly.
+
+**Payload shape:**
+
+```json
+{
+  "event_type": "device.online",
+  "site_id": "default",
+  "event_id": "evt-123456",
+  "timestamp": "2026-10-27T12:34:56",
+  "data": { "mac": "00:11:22:33:44:55", "name": "Access Point" },
+  "origin": "<instance-id>"
+}
+```
+
+A listener ignores messages whose `origin` matches its own instance id, so a
+process does not handle an event twice.
+
+The publish does not sit on the HTTP acknowledgement path. It is dispatched as
+a background task once the local handlers have run, so a Redis that accepts
+connections but stops answering cannot add the connection pool's socket
+timeout to the webhook response, and a sender with a short delivery timeout
+does not retry an event whose handlers already ran. At most 1000 publishes may
+be in flight at once; past that the fan-out drops events with a warning rather
+than queueing without bound, and local handling is unaffected. On shutdown the
+server waits up to 5 seconds for outstanding publishes, then cancels them and
+logs how many never reached Redis.
+
 ## MCP Resources
 
 Resources provide read-only access to UniFi data through standardized URIs.
@@ -3593,7 +4533,7 @@ List all active clients in a site.
 clients = await mcp.read_resource("sites://default/clients")
 ```
 
-## Error Handling
+## Resource Error Handling
 
 ### Error Response Format
 
@@ -3705,14 +4645,18 @@ Create a backup of the UniFi controller configuration.
 ```json
 {
   "backup_id": "backup_20250129_153045",
-  "filename": "backup_2025-01-29_15-30-45.unf",
-  "download_url": "/data/backup/backup_2025-01-29_15-30-45.unf",
+  "filename": "autobackup_10.6.109_20251101_0630_1793514600049.unf",
+  "download_url": "/proxy/network/dl/autobackup/autobackup_10.6.109_20251101_0630_1793514600049.unf",
   "backup_type": "network",
   "created_at": "2025-01-29T15:30:45Z",
   "retention_days": 30,
   "status": "completed"
 }
 ```
+
+**Note**: a UniFi OS console serves backup files from its `/dl/` tree —
+automatic backups from `dl/autobackup/`, manual ones from `dl/backup/`.
+See [Download Backup](docs/UNIFI_API.md#download-backup).
 
 **Example:**
 

@@ -10,7 +10,8 @@ This roadmap is synchronized with `DEVELOPMENT_PLAN.md` and reflects the current
 - Phase 5a: Protect v7 expansion (39 new operations: arm profiles/alarm control, sirens, speakers, fobs, relays, bridges, link stations, alarm hubs, users, POS ingestion)
 - Phase 6: new API domains — Mobility v1.0.0, InnerSpace v1.3.23, Carrier Fabric v1.0.0
 - Phase 7: deployment automation (done) — Ansible playbook for Docker hosts (single or clustered), Helm chart for Kubernetes, and agent setup prompts for server-only, single-server fleet and clustered installs
-- Phase 5+ follow-on: Access expansion — **blocked** (no official Access spec published as of 2026-09-26)
+- Phase 8 (active, revision basis `311fce7`, reconciled 2026-11-08): Network 11 live-controller N1–N4 and endpoint discovery remain open. `DEVELOPMENT_PLAN.md` §4.9 adds the eight PDF/dashboard gap categories without renumbering the existing phases; SD-WAN config/status reads already exist and are undergoing official-path/model repair, while policy parity remains open. Classic standalone target support is not established by the rival's claimed direct mode.
+- Phase 5+ follow-on: Access expansion — **blocked** (no official Access spec published as of 2026-10-27)
 
 ## How to use this roadmap
 
@@ -127,4 +128,5 @@ Goal: turn the server into a multi-site, multi-team operating platform with stro
 | v0.5.0 | Phases 3+4+5a+6 | Tagged 2026-09-28, never published (its contents ship in v0.6.0): 343 tools/60 modules, spec alignment v10.6.106/v7.3.68, Protect v7 expansion, Mobility/InnerSpace/Carrier Fabric, transport auth hardening |
 | v0.6.0 | Fleet Phases 0–5 + Phase 7 | Released 2026-10-12: multi-controller fleet stack, SIEM export and audit retention, Ansible playbook, Helm chart and `-fleet` images, agent setup prompts (the release page has no assets; see v0.6.1) |
 | v0.6.1 | Patch | Released 2026-10-14: release assets (wheel, sdist, SBOM) and the Supermemory v5 client |
+| v0.7.0 | Phase 8 code/doc halves + ops increments | Released 2026-10-29: N3 `statistics_note` in the stats tool output (breaking return-shape change on three list tools), N1 doc steering plus the 10.6.109 live baseline and early N1 answer (`.analysis-reports/live-controller-10.6-baseline-2026-10-29/`), N6 USG gating in `fleet_health`, native MCP prompts, live A2A capabilities, Redis webhook event bus, `UNIFI_MIXED_MODE`, local-build deployment paths, playbook converge test |
 | v1.0.0 | Phase 5 | Enterprise scale and operational excellence |

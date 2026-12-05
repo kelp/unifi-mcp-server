@@ -25,7 +25,7 @@ Fleet tools are built inside functions, not defined at module level, so the "eve
 |--------|-------|-----------------|
 | `register_fleet_tools()` in `src/fleet/tools.py` | `list_controllers`, `select_controller`, `get_active_controller` | always |
 | `register_admin_tools()` in `src/fleet/admin_tools.py` | 11, such as `register_controller`, `create_api_token`, `verify_audit_chain` | `DATABASE_URL` is set, and not read-only |
-| `register_fleet_read_tools()` in `src/fleet/fleet_tools.py` | `fleet_health`, `fleet_sites`, `fleet_inventory`, `fleet_fanout` | `DATABASE_URL` is set |
+| `register_fleet_read_tools()` in `src/fleet/fleet_tools.py` | `fleet_health`, `fleet_sites`, `fleet_inventory`, `fleet_compare_versions`, `fleet_compare_sites`, `fleet_fanout` | `DATABASE_URL` is set |
 
 ## API modes and gating
 
@@ -38,6 +38,8 @@ Fleet tools are built inside functions, not defined at module level, so the "eve
   - the connector tools repeat the check inline.
 - Paths:
   - `SiteManagerClient` (`src/api/site_manager_client.py`) uses the base URL `https://api.ui.com/v1/` and the `X-API-KEY` header.
+  - `SiteManagerClient` SD-WAN reads use `GET /v1/sd-wan-configs`, `GET /v1/sd-wan-configs/{id}`, `GET /v1/sd-wan-configs/{id}/status` (official Site Manager v1.0.0 OpenAPI, retrieved 2026-11-08). The `/v1/` prefix is in the base URL; never add it to the relative endpoint. The list has no pagination and returns `{id,name,type}` summaries; detail and status have distinct nested data. Known nested arrays/objects and enumerated `generateStatus` (`OK`, `GENERATING`, `GENERATE_FAILED`) and site `applyStatus` (`ok`, `creating`, `updating`, `removing`, `createFailed`, `updateFailed`, `removeFailed`) are validated; unknown extensions are preserved. 404 must not become an empty list, and apply status is not tunnel health. The three read tools are in full and system profiles across modes; they need `UNIFI_SITE_MANAGER_ENABLED=true`. These models do not offer typed destination/performance policy parity.
+  - Site health reads all pages of documented `GET /v1/sites`; internet health reads documented `GET /v1/isp-metrics/5m?duration=24h`. The former infers status from offline counts and internet issues, while missing `statistics` stays unknown because its shape varies by Network version. The latter reports the latest ISP interval, not a speed test; zero upload/download fields are unavailable. Do not restore the unsupported `/sites/health` or `/internet/health` requests. All-site internet reads return a list, and cross-site rankings skip missing WAN uptime.
   - Connector calls go to `connector/consoles/{console_id}/proxy/{network|protect}/{path}`.
   - `_validate_connector_params` (`src/tools/connector.py`) checks both inputs before a client is built, and every connector tool uses the normalized values it returns. `console_id` goes through `validate_path_segment` (`src/utils/validators.py`): surrounding whitespace is stripped, then only `[A-Za-z0-9._~:-]` is allowed, up to 256 characters, and an all-dots value is refused. `path` goes through `validate_proxy_path`: leading slashes are stripped, every segment must match the same character set and must not be empty, `.` or `..`, a single trailing slash is allowed, and the whole path is capped at 2048 characters. `?`, `#`, `%` and `\` are refused, so query strings belong in `params`. This keeps a caller, including a `viewer` on `connector_network_get`, inside the proxy prefix.
   - InnerSpace goes through the connector proxy.
@@ -74,6 +76,7 @@ Routing happens in the registry wrapper (`_make_tool_wrapper()` in `src/tool_reg
   - Any write that is not a dry run clears the controller's cached reads.
 - **Workers.** `python -m src.worker` runs health and sync jobs (`src/worker/jobs.py`). Controllers are split between workers by rendezvous hashing and Redis leases (`src/worker/shards.py`).
 - **Fan-out.** `fleet_fanout` runs only read-tier tools that take a `controller` argument, and returns one `{ok, data|error}` entry per controller. Writes are never fanned out. The limits are `UNIFI_FLEET_FANOUT_CONCURRENCY`, `UNIFI_FLEET_FANOUT_TIMEOUT_SECONDS` and `UNIFI_FLEET_FANOUT_DEADLINE_SECONDS`.
+- **Webhook event bus.** When Redis is configured, verified webhook deliveries on `POST /webhooks/unifi` are published to `unifi:webhooks:v1:events` after local handlers run. Other replicas and workers can subscribe to react to events without each receiving the HTTP callback. Messages carry an `origin` instance id; listeners ignore their own messages. Redis outages are logged and do not block the HTTP response (`src/fleet/bus.py`, `src/webhooks/receiver.py`, `WEBHOOK_SETUP.md`).
 - **Install.** The `fleet` extra in `pyproject.toml` adds redis, SQLAlchemy, asyncpg and alembic.
 
 ## Auth, roles and audit
@@ -118,7 +121,7 @@ Routing happens in the registry wrapper (`_make_tool_wrapper()` in `src/tool_reg
 - Spec snapshots for Mobility, InnerSpace and Carrier Fabric are in `scripts/`. Upstream hosts only the current version, so keep old snapshots when you need a diff.
 - MCP resources still read the default controller, not the routed one.
 - Stateful HTTP behind a load balancer needs sticky routing on `mcp-session-id`.
-- Tool modules are chosen once, from the base `UNIFI_API_TYPE`. A registered controller with a different API type still gets that tool set.
+- Tool modules are chosen once, from the base `UNIFI_API_TYPE`. A registered controller with a different API type still gets that tool set, so on a cloud-typed base a registered local gateway is routable while the local-only modules were never registered. Set `UNIFI_MIXED_MODE=true` to register the cloud and local modules together for a mixed fleet; `UNIFI_PROFILE` still narrows the union, and no base `UNIFI_LOCAL_HOST` is needed. See API.md, "Connecting to the cloud API and local gateways together".
 
 ## Known defects (not fixed)
 

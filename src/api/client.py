@@ -23,7 +23,7 @@ from ..utils import (
     validate_backup_filename,
 )
 from .pool import AuthState, active_pool
-from .tls import httpx_verify
+from .tls import httpx_verify, tls_event_hooks
 
 
 class RateLimiter:
@@ -102,6 +102,7 @@ class UniFiClient:
             headers=settings.get_headers(),
             timeout=settings.request_timeout,
             verify=httpx_verify(settings.verify_ssl),
+            event_hooks=tls_event_hooks(settings.tls_server_name),
             follow_redirects=False,  # Prevent HTTP redirects that might downgrade protocol
         )
 
@@ -181,7 +182,7 @@ class UniFiClient:
             # Translate UUID to site name if we have the mapping
             site_name = self._site_uuid_to_name.get(site_id, site_id)
             if site_id != site_name:
-                self.logger.debug(f"Translated site ID: {site_id} -> {site_name}")
+                self.logger.debug("Translated site ID to its short-name form")
 
             # Map cloud API paths to local API paths
             # Cloud API uses different endpoint naming than local API
@@ -193,7 +194,7 @@ class UniFiClient:
 
             local_path = path_mapping.get(cloud_path, cloud_path)
             if cloud_path != local_path:
-                self.logger.debug(f"Translated path: {cloud_path} -> {local_path}")
+                self.logger.debug("Translated cloud path to its local form")
 
             return f"/proxy/network/api/s/{site_name}/{local_path}"
 
@@ -204,7 +205,7 @@ class UniFiClient:
             # Translate UUID to site name if we have the mapping
             site_name = self._site_uuid_to_name.get(site_id, site_id)
             if site_id != site_name:
-                self.logger.debug(f"Translated site ID: {site_id} -> {site_name}")
+                self.logger.debug("Translated site ID to its short-name form")
             return f"/proxy/network/api/s/{site_name}/self"
 
         # Pattern: /proxy/network/v2/api/site/{site_id}/{rest}
@@ -219,7 +220,7 @@ class UniFiClient:
             prefix, site_id, rest = match.groups()
             site_name = self._site_uuid_to_name.get(site_id, site_id)
             if site_id != site_name:
-                self.logger.debug(f"Translated v2 site ID: {site_id} -> {site_name}")
+                self.logger.debug("Translated v2 site ID to its short-name form")
             return f"{prefix}{site_name}{rest or ''}"
 
         # Pattern: /integration/v1/sites/{site_id}/{rest}, with or without the
@@ -258,7 +259,9 @@ class UniFiClient:
             return f"/proxy/network{endpoint}"
 
         # If not recognized, return as-is and log warning
-        self.logger.warning(f"Endpoint does not match known patterns: {endpoint}")
+        self.logger.warning(
+            "Endpoint does not match known translation patterns; passing it through"
+        )
         return endpoint
 
     async def authenticate(self) -> None:
@@ -473,7 +476,7 @@ class UniFiClient:
 
             # ENHANCED LOGGING - Use INFO level to ensure visibility
             if endpoint != translated_endpoint:
-                self.logger.info(f"Endpoint translation: {endpoint} -> {translated_endpoint}")
+                self.logger.info("Endpoint translation applied")
 
             # Construct full URL explicitly to ensure HTTPS protocol is preserved
             # httpx's base_url joining can have issues with protocol handling
@@ -486,10 +489,10 @@ class UniFiClient:
             # CRITICAL: Ensure HTTPS scheme - force replace http:// with https://
             if full_url.startswith("http://"):
                 full_url = full_url.replace("http://", "https://", 1)
-                self.logger.warning(f"Force-corrected HTTP to HTTPS: {full_url}")
+                self.logger.warning("Force-corrected request scheme from HTTP to HTTPS")
 
             # ENHANCED LOGGING - Show actual URL being requested
-            self.logger.info(f"Making {method} request to: {full_url}")
+            self.logger.info(f"Making {method} request")
 
             response = await self.client.request(
                 method=method,
@@ -572,12 +575,12 @@ class UniFiClient:
                         return {"data": data}
                 else:
                     # Empty response body - treat as success with empty data
-                    self.logger.debug(f"Empty response body for {endpoint}, returning empty dict")
+                    self.logger.debug("Empty response body; returning empty dict")
                     json_response = {}
                 return json_response
             except (ValueError, json.JSONDecodeError) as e:
                 # Invalid JSON - log and return empty dict for successful status codes
-                self.logger.warning(f"Invalid JSON in response for {endpoint}: {e}")
+                self.logger.warning(f"Invalid JSON in response: {e}")
                 return {}
 
         except httpx.TimeoutException as e:
@@ -853,7 +856,7 @@ class UniFiClient:
 
         Note:
             This method downloads the actual backup file content.
-            For local API: /proxy/network/data/backup/{filename}
+            For local API: /proxy/network/dl/autobackup/{filename}
         """
         site_id = await self.resolve_site_id(site_id)
         backup_filename = validate_backup_filename(backup_filename)
@@ -861,7 +864,21 @@ class UniFiClient:
 
         # For local API
         if self.settings.api_type == APIType.LOCAL:
-            endpoint = f"/proxy/network/data/backup/{safe_name}"
+            # UniFi OS consoles serve backup files from the /dl/ tree, one
+            # directory per kind: automatic backups live in dl/autobackup/
+            # and manual ones in dl/backup/. The old /data/backup/ path
+            # 404s for every backup on a console (issue #281). Verified live
+            # against a UniFi OS console running Network 10.6.109:
+            # GET /proxy/network/dl/autobackup/{filename} returned the
+            # autobackup with the exact size list-backups reports, and
+            # GET /proxy/network/dl/backup/{filename} returned a manual
+            # backup of 7.3 MB, while /proxy/network/data/backup/{filename}
+            # answered 404 for both. The console's own cmd/backup response
+            # names the same tree: {"url": "/dl/backup/10.6.109.unf"}.
+            if backup_filename.startswith("autobackup_"):
+                endpoint = f"/proxy/network/dl/autobackup/{safe_name}"
+            else:
+                endpoint = f"/proxy/network/dl/backup/{safe_name}"
         else:
             # Cloud API
             endpoint = f"/ea/sites/{site_id}/backups/{safe_name}/download"
@@ -874,34 +891,68 @@ class UniFiClient:
 
         return response.content
 
+    async def download_bytes(self, endpoint: str, accept: str | None = None) -> bytes:
+        """Download binary content from an authenticated controller path.
+
+        Routed through :meth:`_translate_endpoint` so a caller holding a site
+        UUID still reaches a v2 route that only accepts the site short name.
+
+        Args:
+            endpoint: Absolute API path on the configured controller origin.
+            accept: Value for the ``Accept`` header. Some capture routes are
+                content-negotiated: the console answers ``406 Not Acceptable``
+                unless the request names the media type it wants, and sends no
+                ``Accept`` header of its own on the client's behalf.
+
+        Returns:
+            Raw response content.
+        """
+        full_url = f"{self.settings.base_url}{self._translate_endpoint(endpoint)}"
+        headers = {"Accept": accept} if accept else None
+        response = await self.client.get(full_url, headers=headers)
+        response.raise_for_status()
+        return response.content
+
     async def delete_backup(
         self,
         site_id: str,
         backup_filename: str,
     ) -> dict[str, Any]:
-        """Delete a specific backup file.
+        """Delete a backup file.
 
         Args:
             site_id: Site identifier
             backup_filename: Backup filename to delete
 
         Returns:
-            Deletion confirmation response
+            The controller's response to the delete command
 
         Note:
-            For local API: DELETE /proxy/network/api/backup/delete-backup/{filename}
+            For local API: POST /proxy/network/api/s/{site}/cmd/backup
+            with body {"cmd": "delete-backup", "filename": ...}
+
+            The previous route, DELETE /proxy/network/api/backup/delete-backup/{filename},
+            answered api.err.NoSiteContext on a UniFi OS console: that route
+            needs a site context it never carried. The delete command is the
+            one the backup manager that lists the backups already answers.
         """
         site_id = await self.resolve_site_id(site_id)
         backup_filename = validate_backup_filename(backup_filename)
-        safe_name = quote(backup_filename, safe="")
 
-        # For local API
         if self.settings.api_type == APIType.LOCAL:
-            endpoint = f"/proxy/network/api/backup/delete-backup/{safe_name}"
-        else:
-            # Cloud API
-            endpoint = f"/ea/sites/{site_id}/backups/{safe_name}"
+            # Use site name (e.g., "default") not UUID for local API
+            site_name = self._site_uuid_to_name.get(site_id, site_id)
+            endpoint = f"/proxy/network/api/s/{site_name}/cmd/backup"
+            payload = {"cmd": "delete-backup", "filename": backup_filename}
+            try:
+                return await self.post(endpoint, json_data=payload)
+            except ResourceNotFoundError as e:
+                # Name the backup rather than the route it did not find.
+                raise ResourceNotFoundError("backup", backup_filename) from e
 
+        # Cloud API
+        safe_name = quote(backup_filename, safe="")
+        endpoint = f"/ea/sites/{site_id}/backups/{safe_name}"
         return await self.delete(endpoint)
 
     async def restore_backup(

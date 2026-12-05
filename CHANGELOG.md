@@ -7,15 +7,533 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-30
+
 ### Added
+
+- The repository is a Claude Code plugin and a self-hosted Claude marketplace
+  (`.claude-plugin/`). The plugin runs the published package over stdio,
+  read-only and with a small tool profile by default, and carries no
+  credential. ChatGPT and Codex get a skills-only package. See
+  `docs/PLUGINS.md`.
+
+- `update_wlan` now sets the 6 GHz roaming assistant (`roaming_assistant_6e_enabled`, `roaming_assistant_6e_rssi`, -90..-60 dBm), 802.11r Fast BSS Transition (`fast_roaming_enabled`) and 802.11v BSS Transition Management (`bss_transition`). Field names verified against a live UniFi Network controller.
+
+- Protect 7.4.110 deltas (pinned spec `scripts/protect-api-spec-v7.4.110.json`,
+  which `scripts/fetch-specs.sh` now fetches). External arm profile create and
+  update accept `pin_codes` (up to 50 `{title, code}` entries) alongside the
+  deprecated `pin_code`, and profiles return `arms_without_pin` and
+  `skips_pin_lockout`. Fobs return typed `keypadSettings` including
+  `armIndicatorEnabled` and `nightIndicatorEnabled`; these are read-only because
+  the fob `PATCH` body accepts only `name`. Mock-tested against the pinned spec,
+  not live-verified.
+
+- `get_historical_stats` takes `source` (`legacy` by default, or `auto` or
+  `modern`). It reads the Network 11 MODERN statistics engine
+  (`stats/recent/series`, `wanBySite`) for site-level series when the
+  controller reports MODERN, and keeps the legacy `stat/report` archive for
+  every subject without a documented MODERN schema. Every result now carries
+  `source`. `get_statistics_source` and `get_recent_statistics_series` return
+  typed models (`StatisticsSourceResult`, `RecentStatisticsSeries`). The
+  LEGACY answer is live-observed on 10.6.111; the MODERN path is mock-tested
+  only.
+
+- Added a local-controller-only, bounded `collect_inventory_topology` read tool and capability-gated `inventory_topology_review` prompt. The additive versioned evidence envelope reports section failures, truncation and unknown freshness without exposing client identity or raw controller responses. Existing resource URI and return contracts are unchanged. Validated with offline mocks and independent source review; approved lab verification remains pending.
+
+### Changed
+
+- NVIDIA's signed `skill-card-generator` skill is vendored byte-exact into the
+  agent skill directories, with its provenance recorded in `skills-lock.json`.
+  Formatting hooks and CodeQL skip the vendored tree so its signature stays
+  verifiable.
+- Dependency updates: `pydantic` 2.14.4, `pyyaml` 6.0.4, `agnost` 0.2.1,
+  `authlib` 1.9.10, `redis` 8.2.0; dev tooling `ruff` 0.17.6, `fakeredis`
+  2.41.0, `types-pyyaml` 6.0.12.20261122; CI `trufflehog` 3.100.1.
+
+### Security
+
+- WLAN responses now mask every non-empty `x_*` field (not only `x_passphrase` and `x_iapp_key`) and the per-client keys in `sae_psk`, so secret fields added by newer firmware are not returned to MCP clients.
+
+- `pin_code` and `pin_codes` are credential fields: they are redacted from audit
+  records, dry-run previews and error text. External arm profile responses now
+  also strip `pin_codes`, which the previous `pincodes` key did not match.
+
+## [0.12.0] - 2026-11-25
+
+### Fixed
+
+- Site Manager health tools now derive site summaries from documented
+  `GET /v1/sites` and internet metrics from `GET /v1/isp-metrics/5m`, instead
+  of calling unsupported `/sites/health` and `/internet/health` routes.
+  Missing version-dependent statistics remain unknown, all-site internet
+  reads return each reported site, and zero ISP upload/download fields no
+  longer appear as measured connection speeds. Cross-site comparisons retain
+  sites without metrics and do not rank sites without reported WAN uptime.
+  Site status now reflects device availability from counts; issue entries are
+  reported separately instead of automatically marking a site degraded.
+
+### Documentation
+
+- The complete operator and developer skills library is now documented in the
+  README and published in the Mintlify documentation.
+
+### Verification
+
+- Site Manager health mapping was checked read-only against one account. The
+  added edge cases use mocked responses; version-wide live behavior remains
+  unverified.
+
+## [0.11.0] - 2026-11-23
+
+### Fixed
+
+- **A configured audit log path is no longer discarded by the memoized
+  logger.** `get_audit_logger` returns one logger per process, so the first
+  caller fixed the file and `main.py` reaches it with no argument before the
+  settings-aware call in `src/fleet/db/audit_store.install`. The logger was
+  therefore built with the relative `audit.log` fallback, and every later
+  call carrying the operator's configured path was ignored. Under a
+  read-only root filesystem — the chart sets
+  `readOnlyRootFilesystem: true`, and the working directory is `/app` —
+  that fallback cannot be written and each record fails with
+  `[Errno 30] Read-only file system`. A supplied path now retargets the
+  existing instance rather than rebuilding it, because callers assign
+  `sink` (the Postgres store) and `forwarder` (SIEM) on the object they
+  were handed and a replacement would silently drop both.
+
+  A fleet deployment was not affected: `audit_store.install` replaces the
+  file with a Postgres sink, so records went to the `audit_log` table as
+  designed. The loss was confined to file-based (non-fleet) deployments
+  whose working directory is not writable.
+
+- **A retarget can no longer split the audit hash chain.** `_write` resolves
+  the chain key from `self.log_file` and then opens `self.log_file`, both
+  under `_chain_lock`. Retargeting without that lock could land between the
+  two reads, appending a record sealed against the old file's chain to the
+  new file so `audit_verify` rejected the chain. `retarget` now takes the
+  lock.
+
+- **Two concurrent first callers can no longer build two audit loggers.**
+  `get_audit_logger` did an unlocked check-then-assign on the module global,
+  so a racing pair could each construct an instance and the loser's `sink`
+  (Postgres) and `forwarder` (SIEM) assignments were silently dropped along
+  with its object. The check is now double-checked under a dedicated lock.
+
+## [0.10.0] - 2026-11-22
+
+### Added
+
+- **Inventoried Ubiquiti's official source materials and evaluated its
+  Ansible collection**
+  (`docs/research/unifi-official-source-materials-and-ansible-collection.md`).
+  Two artifacts the repo was not using exist at predictable per-service
+  paths: `postman-collection.json` for all six services, and
+  `quick_start.ansible` for Network and Protect only. The six
+  `ai-gettingstarted.md` notes are one prompt template with the service name
+  substituted, carrying no endpoint data, so they add nothing to the
+  contracts - but they are citable vendor statements that all six services
+  authenticate with an `X-API-Key` header, that the canonical discovery
+  chain is root `llms.txt` -> per-service `llms.txt` -> `openapi.json`, and
+  that the Site Manager Connector is the sanctioned cloud-to-on-premises
+  bridge. None mentions a console login. There is no UniFi Access entry of
+  any kind, now confirmed a third independent way.
+
+  **The official `ubiquiti.unifi_api` collection (1.0.0) was installed and
+  exercised against a live Network 10.6.111 console, and has three defects.**
+  The first is safety-critical: `supports_check_mode=True` is declared but
+  `run()` never reads `check_mode`, so writes are transmitted during
+  `ansible-playbook --check`. Confirmed against a throwaway local listener
+  rather than by reading alone - it received the POST during a dry run while
+  Ansible reported `changed=True`, and no controller was involved.
+  Separately, `get_spec_url` calls `os.path.exists()` on an `https://` URL,
+  which is always false, so the spec-fallback branch always runs; and that
+  fallback does `.get("data", []).get("versions", [])`, which raises
+  `AttributeError` on any response lacking a `data` key - including the HTTP
+  401 its discovery endpoint returns to a console API key. Out of the box
+  every call fails, masking the real unauthorized error behind a type error.
+  Reads work once the spec cache is pre-seeded, recorded as a verified
+  workaround. `validate_certs` also defaults to `false`.
+
+  Assessment: not worth adopting. It is a raw REST passthrough over
+  contracts this server already implements natively, and this server has the
+  stronger safety properties - confirmation-gated writes, a real dry-run
+  mode, tiered permissions, and TLS verification that is not off by default.
+  Its value is as reference for the sanctioned base-URL shapes
+  (`{base_url}/proxy/{app}/integration`), the cloud proxy route, and the
+  vendor's own position that idempotency is the caller's responsibility.
+
+  Recommends pinning `site-manager_v1.0.0_openapi.json`, the only one of the
+  six services with no pin in `scripts/` despite the client and 16 tools
+  depending on it, and reporting the three defects upstream. Neither is
+  actioned here.
+
+- **Matter and Thread inventory reads (coverage items 19 and 20).** Network 11
+  added a Settings > Matter page; neither the Site Manager v1.0.0 contract
+  (10 paths) nor the Network v11.0.97 Integration contract (44 paths)
+  publishes a Matter or Thread path, so the surface was established from the
+  vendor's own application package. `list_thread_networks`,
+  `list_matter_nodes` and `list_matter_thread_clients` read
+  `GET /proxy/network/v2/api/site/{site}/thread-networks`,
+  `.../matter/nodes` and `.../clients/active` respectively. All three project
+  the controller's records through allowlist models: the active-client record
+  is wide and carries fields such as `fingerprint` and `ip`, which are not
+  republished. A 404 from a feature route means the release lacks Matter
+  support and is reported as `supported: false`; a 404 caused by an unknown
+  site id is raised instead, since the two are indistinguishable by status
+  alone and a mistyped site must not look like a missing feature.
+
+  **Evidence, stated precisely.** The two Matter/Thread route paths and their
+  operation summaries are *derived* from Network Application
+  `v11.0.97-37231-1` (MD5 `6f0359d2bc4c01eebd5f92bdacb6447d`, verified before
+  use), decoded from its private backend archive; the controller's own UI
+  bundle calls the same two paths. Both routes answer **404 on Network
+  10.6.111**, while a control route in the same v2 family
+  (`.../trafficroutes`) answers **200** with the same API key in the same
+  run - so the 404 is route absence on 10.6, not an auth refusal, and this
+  server's API-key auth is accepted on this route family.
+  `.../clients/active` **is** live-verified on 10.6.111 and its records carry
+  the `type` discriminator the client tool filters on. No successful Matter
+  or Thread read has been observed, because no Network 11 console was
+  available: these three tools are **implemented-needs-verification** and are
+  mock-tested only. Full record, including the seven derived Matter *write*
+  routes that are deliberately **not** implemented:
+  `docs/research/matter-thread-network-11-discovery.md`.
+
+  A node's Matter pairing code (`setupCode`) and a Thread border router's
+  `fingerprint`, `host`, `domainName`, `stateBitmap`, `sequenceNumber` and
+  `backboneRouterPort` are never surfaced, and Matter fabric identifiers are
+  reduced to a count; each exclusion is locked by a regression test. The
+  pairing code is a live credential - a holder can commission the device into
+  another fabric - and it is confirmed real in the 11.0.97 schema, so the
+  exclusion is a decision rather than an accident. 18 unit tests cover the
+  shaping, the allowlists, the 404-means-unsupported path, a real failure
+  propagating instead of being reported as unsupported, malformed entries, an
+  unknown commissioning state, cloud-mode refusal and site validation.
+- **sirkirby parity: four negative findings, no code needed
+  (`docs/research/sirkirby-parity-negative-findings.md`).** Four parity items
+  were investigated and none of them needs an implementation.
+
+  **UniFi Access has no official API to build against.** Ubiquiti's canonical
+  index (`developer.ui.com/llms.txt`) lists six services - Network, Protect,
+  Mobility, InnerSpace, Site Manager, Carrier Fabric - and Access is not one
+  of them; the obvious spec URLs all 404. There is no contract to pin, and
+  the competitor's own docs state that Access mutations require a console
+  login rather than an API key.
+
+  **Protect has no documented alarm-rule surface at any published version.**
+  The pinned v7.4.96 and the current v7.4.102 expose an identical set of 61
+  paths, and the only alarm paths - `/v1/alarm-hubs`, `/v1/alarm-hubs/{id}`,
+  `/v1/alarm-hubs/{id}/outputs/{outputId}/trigger` and
+  `/v1/alarm-manager/webhook/{id}` - are already covered here. Rule CRUD is
+  reached by the competitor through the SuperAdmin-gated UniFi OS Alarm
+  Manager, a privileged private surface.
+
+  **Site Manager is already at parity and beyond:** 16 tools against the
+  competitor's 9, with all 10 documented v1.0.0 paths covered.
+
+  **The Network event WebSocket upgrades and then closes without
+  delivering.** Live on Network 10.6.111 with an API key,
+  `wss://.../proxy/network/wss/s/{site}/events` accepts the HTTP upgrade -
+  so this is not a handshake auth rejection - then closes with code 1000 and
+  no reason after ~0.1s, having sent no frame; reproducible 4/4 including
+  with an `Origin` header. A bounded recent-events read would therefore
+  return zero messages every time, which is worse than the existing
+  poll-based event tools because it would read as "no events" rather than
+  "unavailable". The poll-based tools remain the supported path.
+
+  Two premises in the comparison did not survive checking and are corrected
+  in the record: this server's Site Manager set is larger, not smaller, than
+  the competitor's, and its InnerSpace reads already work over the Cloud
+  Connector proxy with an API key rather than needing a console login.
+
+  **Reviewed the six supplied OpenAPI documents** in `~/inbox/unifi-api-spec`
+  (site-manager v1.0.0, network v11.0.97, protect v7.4.102, innerspace
+  v1.3.23, mobility v1.0.0, carrier-fabric v1.0.0). All six are
+  byte-identical to the live vendor URLs, and the bundle contains no Access
+  document - corroborating the Access finding from a second direction. It
+  adds no endpoint: for all five services the repo pins, the supplied
+  document is parsed-equal to the pinned one. Two housekeeping items fall
+  out, neither actioned here: **Site Manager v1.0.0 is the one service with
+  no pin in `scripts/`** even though the client and 16 tools depend on it,
+  and `scraped-api-spec-v11.0.97.json` is not a scrape - it is
+  parsed-equal to the official Network contract including all 380 schemas,
+  so the filename understates its provenance.
+
+  Corrects an earlier claim in this entry that the Protect pin was a release
+  behind: `developer.ui.com` serves the **same document** under
+  `protect/v7.4.96` and `protect/v7.4.102` - equal paths, operations and
+  schemas, both reporting `info.version: 0.0.0` - so there is no drift and
+  no refresh to make.
+
+- **Live Flows: fetch one flow by id, and the terminate-connection finding
+  (coverage item 17).** `get_traffic_flow_details` said the v2 endpoint had
+  no "fetch by id" lookup, so it fetched the whole 50-flow window and
+  scanned it. That is not true: `GET
+  /proxy/network/v2/api/site/{site}/traffic-flows/{flow_id}` answers 200 with
+  the same object a list row carries, and 404 for an id the controller does
+  not know. Live-verified 2026-11-21 against Network 10.6.111. The tool now
+  fetches the flow directly, so a flow that has aged out of the list window
+  is still found; the list scan stays as a fallback. Four unit tests cover
+  the lookup, the fallback and the not-found case.
+
+  The terminate-connection action the brief asks for **does not exist** on
+  this console, and the probe that could have misled is recorded in
+  `docs/research/coverage-item-17-live-flows.md`: `POST` on
+  `/traffic-flows/<anything>` answers 405 - including a segment that
+  cannot exist - so the 405s on `/traffic-flows/terminate`,
+  `/traffic-flows/actions` and `/traffic-flows/terminate-connection` are the
+  GET-only `{id}` pattern rejecting POST, not three hidden routes. The
+  Threats/Blocked classification views the brief asks about **do** have a
+  real surface and are already exposed by `get_traffic_flows`'s `action` and
+  `risk` filters; streaming semantics do not, so no streaming tool was
+  written.
+
+- **Client-connection events and bulk client editing (coverage item 23).** Two
+  tools, both live-verified against Network 10.6.111. `list_client_connection_events`
+  reports who joined and left the network with the access point, WLAN, channel
+  and signal they used: the controller's `stat/alarm` route answers 404 on
+  Network 10.x, so the events come from the v2 system log's `all` tab under
+  `type: CLIENT_CONNECTION`, with the direction in the row key
+  (`CLIENT_CONNECTED_WIRELESS_2` / `CLIENT_DISCONNECTED_WIRELESS_2`) and the
+  client MAC in `parameters.CLIENT.id`. The system log ignores its own
+  `filter` object - filtering by `category`, `type` or `key` each returned the
+  same unfiltered page - so the selection is applied to the returned rows;
+  pagination does work, so the window is pulled page by page.
+  `bulk_client_action` applies `block`, `unblock`, `reconnect` or `forget` to
+  several clients and reports each one separately. The controller's
+  `cmd/stamgr` route does accept a `macs` list, so block, unblock and forget
+  go out as ONE request; `kick-sta` reads only the singular `mac` field
+  (a list, or no `mac` at all, answers HTTP 500), so a reconnect is issued
+  one request per client and the result says which happened. Unknown MACs are
+  reported and never sent: `block-sta` on a MAC the site has never seen
+  **creates** a blocked client record, so every MAC is checked against the
+  site inventory first. Both tools are confirmation-gated where they mutate
+  state, and the bulk tool caps a call at 100 clients. Evidence record in
+  `docs/research/coverage-item-23-client-connection-and-bulk-actions.md`.
+
+- **Discovery findings for SD-WAN policy authoring, Object Oriented Networking
+  and console-level backups (coverage items 26, 5 and 9).** Three surfaces the
+  brief asks for were searched for against the published specification and the
+  live console, and none of them is reachable, so nothing was modelled or
+  invented. **SD-WAN (item 26):** the Site Manager v1.0.0 OpenAPI document -
+  published without portal auth, like the repository's other specs - has ten
+  paths, and the SD-WAN ones are `GET` only
+  (`sd-wan-configs`, `sd-wan-configs/{id}`, `sd-wan-configs/{id}/status`);
+  there is no SD-WAN write path anywhere in the document, and its
+  `components.schemas` is empty, so the detail response is an example rather
+  than a typed steering-policy contract. The repository's own `SDWANConfig`
+  model already said the nested values were not a typed contract, and the
+  specification confirms it. **OON (item 5):** `oon`, `oon/objects`,
+  `policy-engine`, `policy-engine/objects`, `objects`,
+  `object-networking`, `oon-sites` and `site-objects` all answer 404 under the
+  console's v2 site API - with `content-filtering` answering 200 alongside
+  them as a control - and neither the pinned Network v11.0.97 Integration
+  API spec nor the Network UI bundle has an OON path or route string.
+  **Console-level backups (item 9):** `backups`, `system/backup`,
+  `system/backups`, `system/backup-schedules` and `backup-schedules` all
+  answer 404, and the console's backup belongs to the separate UniFi OS
+  Portal service - the Network bundle's own
+  `API_ERROR_UNIFI_OS_BACKUP_NOT_ALLOWED` message says to use "the file
+  generated from UniFi Network's System page, not the configuration backup in
+  your UniFi OS Portal". The Network-application backup surface remains
+  covered as it was. Findings, with the method and every status code, in
+  `docs/research/coverage-items-26-5-9-discovery-findings.md`.
+
+- **Classic-server controller labelling guidance (coverage item 15).** A
+  standalone, self-hosted Network Application Server cannot be detected from
+  the API — `/v1/info` returns only `applicationVersion`, with no host-type
+  field — so the platform break has to be recorded as operator-provided
+  metadata. The `deployment=classic-server` label convention is now stated in
+  `API.md` and in the fleet operations skill, together with how to set it
+  (`register_controller` / `update_controller`, whose `labels` mapping
+  **replaces** the controller's labels rather than merging into them) and how
+  to act on it (`fleet_health` and `fleet_sites` both take a `labels` filter
+  that matches only controllers carrying **all** the given labels). The
+  `fleet_health` docstring and `docs/NETWORK_11_COMPATIBILITY.md` already
+  described the break; what was missing was the procedure, and the skill
+  previously told the reader not to guess at a label convention without
+  naming the one in use.
+
+- **Console port guidance for `base_url` (coverage item 8).** `UNIFI_LOCAL_PORT`
+  was documented as "Local gateway port" with the default `443`, and nothing
+  said which port a console's API actually lives on. It does: a UniFi OS
+  appliance serves the API on `443`, UniFi OS Server 5.1.15 or later on
+  `11443`, and a legacy self-hosted Network Application Server on `8443`.
+  API.md now carries a table of these, the ports that are **not** the API and
+  will not work if pointed at (`8444`, the captive/secure portal, changed from
+  `8843` on the Network Server; `11084`, an internal port that UniFi OS Server
+  5.1.15 restricted to loopback on Linux; `8080`, device inform; and `8843`,
+  hotspot portal redirection), and the caveat that this server's request paths
+  target UniFi OS, so interoperability with a classic standalone server is
+  unverified. It also states that reaching a self-signed UniFi OS console
+  needs **both** `UNIFI_LOCAL_CA_FILE` (trust) and
+  `UNIFI_LOCAL_TLS_SERVER_NAME` (the name checked), because `src/api/tls.py`
+  keeps certificate and name verification both on. Port `28082` is called out
+  as a device-side path for packet capture and support-file downloads, which
+  this server does not use. Documentation only; no behaviour change.
+- **Coverage item 22 evidence: external Network Lists are a negative finding.**
+  The external-URL source field of traffic matching lists does not exist in the
+  documented surface. The Network 11.0.97 Integration API specification carries
+  only `name`, `type` and `items` on the create, update and read schemas, with
+  no property whose name contains `url`, `source` or `external`; no
+  traffic-matching-list module exists in the controller's UI bundle; and the
+  live console reports zero traffic matching lists. No model or tool change is
+  made, because inventing a field would be inventing an endpoint. Evidence
+  record in `docs/research/coverage-item-22-external-network-lists.md`.
+- **Coverage item 14 evidence: the `platform_compat` scope limit.** The brief
+  asked whether any signal can extend `platform_compat` to cloud or unsynced
+  controllers. It cannot, and the limit is in **collection**, not analysis: the
+  USG signal is the synced device inventory, and the worker collects that for
+  local controllers only, because the cloud APIs list devices per host rather
+  than per site. The check itself is already controller- and site-agnostic, so
+  a worker change that populated the inventory for cloud controllers would
+  extend it unchanged. For an unsynced local controller no new signal is
+  needed — the flag appears on the next sync. No code change is made; the
+  limit is recorded in `docs/research/coverage-item-14-platform-compat-scope.md`
+  and cross-referenced from `docs/NETWORK_11_COMPATIBILITY.md`.
+- **Phase 3 live verification plans (coverage items 28-30, 12, 13, 16).** The
+  items that need hardware this project does not have now have executable
+  plans rather than a note that they are blocked. Two documents: a Protect
+  7.4.96 checklist covering external arm profile CRUD, arm/disarm, the
+  204-on-delete normalisation, the `/v1/subscribe/updates` WebSocket upgrade
+  and its four stop reasons, and the stop-siren 204; and a Network 11 upgrade
+  protocol covering the statistics engine's empty-history and MODERN series,
+  the Zone-Based Firewall legacy-write rejections, and the site-UID claim,
+  written as the "after" half against the 10.6.109 baseline already recorded
+  in `.analysis-reports/`. Each step names the expected response and the
+  baseline capture to compare against. No behaviour claim is made: the plans
+  are prepared, not executed.
+- **Console NetFlow export configuration and gateway packet capture (coverage item 2).** Six direct-local-console tools: `get_netflow_export_config` and `update_netflow_export_config` against the private `get/setting/netflow` and `set/setting/netflow` routes, plus `start_gateway_packet_capture`, `get_gateway_packet_capture_status`, `stop_gateway_packet_capture` and `download_gateway_packet_capture` against the site-scoped `pcap-start` / `pcap-status` / `pcap-stop` / `pcap-get` v2 routes. Neither surface exists in the official Integration API, so both reject Cloud Connector mode explicitly. The NetFlow write is a read-modify-write that reads the record back, because the controller **merges** the payload instead of replacing it and no route can clear a key once written. Capture downloads are confirmation-gated, confined to `UNIFI_PACKET_CAPTURE_DOWNLOAD_DIR`, opened without following symlinks and written mode `0600`, returning path/size/SHA-256 rather than packet data. Routes, verbs, required fields and validation ranges were verified live against Network 10.6.111; the capture routes were confirmed only in their error paths, so a successful capture lifecycle — and the `/txt` rendering, which answered `406` with no capture present — is **not** live-verified. Evidence record in `docs/research/coverage-item-2-netflow-packet-capture.md`.
+- **Protect 7.4.96 coverage for the ranked competitor gaps.** External Alarm Manager profiles (`list`/`get`/`create`/`update`/`delete`/`arm`/`disarm` on `/v1/external/arm-profiles`), `list_protect_model_updates` (a bounded WebSocket sample from `/v1/subscribe/updates` with `model_keys`), and `stop_protect_speaker_siren`. NVR reads now surface `featureFlags.useExternalAlarmManager` and `armMode`; sensors surface `isMountedIncorrectly`; cameras surface `videoMode` including `antiFlicker`. PIN-bearing keys are stripped from external-profile responses. Mock-tested against the published 7.4.96 spec; write paths and WebSocket behavior are not live-verified.
+- **Network 11 MODERN statistics engine reads.** `get_statistics_source` and `get_recent_statistics_series` call the controller-wide v2 paths `/proxy/network/v2/api/stats/source` and `/stats/recent/series` (not the Integration API). Mock-tested; not live-verified on a Network 11 controller.
+
+### Fixed
+
+- **The `/txt` packet-capture rendering now works.** The console
+  content-negotiates that route: it answers `406 Not Acceptable` for every
+  media type except `text/plain`. The capture tool sent no `Accept` header at
+  all, so httpx defaulted to `*/*` and the text variant could never have
+  succeeded. `UniFiClient.download_bytes` now takes an optional `accept`, and
+  the tool sends `text/plain` for the text variant and none for the binary
+  route. Found by running a complete capture end-to-end against a live
+  console (Network 10.6.111): start → `CAPTURING` → `READY_TO_DOWNLOAD` →
+  download, where the artefact is a gzip-compressed tar holding a valid
+  12,916-packet pcap, and the `/txt` dump carries the same 12,916 packets.
+- **Protect external arm profile list pagination and ID handling (coverage item 28).** The pinned Protect 7.4.96 specification defines `/v1/external/arm-profiles` with **no query parameters** and a bare-array response, so the `limit`/`offset` forwarded as query parameters were never honoured and the tool always returned the entire collection. It now requests the whole collection and applies the window locally, reporting `totalCount` for the collection size and `count` for the page size. External-profile IDs are additionally validated as a single path segment before interpolation, so an ID containing `/`, `..`, a space or a query character is rejected instead of retargeting the request. Both defects were raised by the Codex review of #316; #319 fixed the third. Regression-tested at tool and client level, including proof that the new tests fail against the previous implementation.
+- **Clear-text logging of private identifiers in the API client**: `UniFiClient`
+  no longer interpolates endpoints, request URLs or site identifiers into its
+  diagnostic log messages. This extends the convention already documented in
+  `_translate_endpoint` ("controller-identifying data does not belong in logs")
+  to the remaining ten log sites, and clears the CodeQL
+  `py/clear-text-logging-sensitive-data` findings that surfaced once the
+  packet-capture tools began passing validated MAC addresses in request paths.
+  Every request is still recorded structurally by `log_api_request` (method,
+  translated endpoint, status code and duration), so request-level diagnostics
+  are unchanged. Wrapping these messages in `sanitize_log_message` was tried
+  first and rejected: CodeQL does not model it as a sanitizer, so taint still
+  reached the sink and the findings persisted.
+
+- **Protect no-content writes no longer fail JSON decoding.** `ProtectClient` now treats HTTP 204 and other successful empty-body responses as `{}`. This fixes `delete_protect_external_arm_profile` and `stop_protect_speaker_siren`, with client and tool regression coverage.
+- **`list_protect_model_updates` now performs the WebSocket upgrade required by the Protect specification.** The previous implementation issued a one-shot HTTP GET to a streaming endpoint. The tool now opens a bounded direct-console WebSocket subscription, sends the API key only in the upgrade header, validates JSON object frames, closes on deadline or message cap, and rejects Cloud Connector mode explicitly because Ubiquiti does not proxy WebSocket upgrades. Protocol-tested with a real local HTTP 101 exchange; live Protect 7.4.96 verification remains pending.
+
+- **`npx skills` (and similar package-skill installers) now see every skill, not just one.** Those installers read only a `SKILL.md` at the repository root; with one there, they installed just that file and silently ignored every folder under `skills/`, which held the rest of the operator and developer skills. The root-level overview moved to `skills/unifi-mcp-setup/SKILL.md`, alongside the others, so a package-skill install (or a manual `cp -r skills/<name>`) now reaches all of them. (#310)
+
+- **The server starts when its working directory is read-only.** The A2A audit logger is built at import time and created its default `logs/` directory relative to the working directory. Claude Desktop on macOS starts a stdio server in `/`, which is read-only, so `uvx unifi-mcp-server` died with `OSError: [Errno 30] Read-only file system: 'logs'` before answering `initialize`. A directory that cannot be created is now a startup warning: A2A audit entries stay in memory and each failed write is still reported. The tool audit log is unchanged, so with the default `UNIFI_AUDIT_FAIL_CLOSED` a write is still refused until `UNIFI_AUDIT_LOG_PATH` points at a writable absolute path.
+- **Security Scanning no longer fails a clean scan because GitHub dropped the artifact upload.** The weekly run on 2026-11-09 scanned clean (Bandit, CodeQL, pip-audit, secrets, Trivy) then died on `actions/upload-artifact` with `Failed to FinalizeArtifact: Unable to make request: ECONNRESET` after the zip had already reached blob storage. Report uploads now continue on that class of error; the scan step remains the gate.
+
+## [0.9.0] - 2026-11-08
+
+### Added
+
+- **`UNIFI_LOCAL_TLS_SERVER_NAME` checks the console's certificate against a name other than `UNIFI_LOCAL_HOST`.** The certificate UniFi OS generates for itself names `unifi.local`, `localhost` and `127.0.0.1`, not the console's LAN address, so with `UNIFI_LOCAL_HOST` set to that address the name check failed even with the right `UNIFI_LOCAL_CA_FILE`. Set `UNIFI_LOCAL_TLS_SERVER_NAME=unifi.local` and the client sends that name as SNI and checks the certificate against it, while still connecting to `UNIFI_LOCAL_HOST`. It applies only to a local controller with verification on, and a startup warning says when `UNIFI_LOCAL_VERIFY_SSL=false` makes it ignored.
+
+### Fixed
+
+- **Site Manager SD-WAN reads now use the documented v1.0.0 endpoints and preserve official fields.** `list_sdwan_configs`, `get_sdwan_config` and `get_sdwan_config_status` used `/v1/sdwan/configs`, while Ubiquiti documents `/v1/sd-wan-configs`; their synthetic snake-case models rejected official list/detail/status responses. The read repair validates path identifiers, preserves nested status/tunnel data and refuses to report a 404 as an empty list. The returned fields for official responses now follow upstream `id`, `name`, `type` and nested camelCase data instead of fabricated `config_id`/`topology_type`/`deployment_status` fields; consumers expecting those synthetic keys must adapt. Verified against official spec fixtures locally, not a live Site Manager account.
+
+- **The Codecov upload is pinned to the coverage report again.** `codecov/codecov-action` v5 dropped the singular `file` input, so the v7 action ignored it, logged an "Unexpected input(s) 'file'" warning on every run and fell back to searching the whole workspace for coverage reports. The upload now names the report pytest writes (`files`) and turns the search off (`disable_search`), which is what the old singular input did.
+
+- **`download_backup` can fetch the backups `list_backups` reports (#281).** A UniFi OS console serves backup files from its `/dl/` tree — automatic backups from `dl/autobackup/`, manual ones from `dl/backup/` — while the tool asked for `/proxy/network/data/backup/{filename}`, which 404s for every backup on a console. Verified live against a UniFi OS console on Network 10.6.109: `GET /proxy/network/dl/autobackup/{filename}` returned the autobackup with the exact size `list-backups` reports, and `GET /proxy/network/dl/backup/{filename}` returned a manual backup of 7.3 MB, where the old path answered 404 for both. The console's own `cmd/backup` response names the same tree (`{"url": "/dl/backup/10.6.109.unf"}`). Note that a manual backup is named for the version it was taken from (`10.6.109.unf`), not the `backup_YYYY-MM-DD_HH-MM-SS.unf` pattern the API documentation gives.
+
+- **Traffic matching lists model their items the way the API sends them (#282).** The Integration API represents each entry as an object carrying a `type` discriminator — `{"type": "PORT_NUMBER", "value": 53}` — not as a bare string, so reading any non-empty list failed validation ("Input should be a valid string") and creating one was rejected with "Missing $.items[0].type value". The models now carry the API's item objects, `list_traffic_matching_lists` returns them, and `create_traffic_matching_list`/`update_traffic_matching_list` accept plain values as before, mapping each onto the shape its list type calls for (a port for `PORTS`, an address or CIDR for the IP lists). The create payload carries only the fields an item actually uses, since the API rejects an unused one — "Unknown request body property '$.items[0].start'". Items are also checked against the API's own constraints before they are sent: a port must be an integer from 1 through 65535, and an item type must be one the list type takes, so a plain value cannot convert into an unsupported one (an IPv6 list has no range type).
+
+- **`create_firewall_policy` no longer sends `create_allow_respond` unless it is asked to (#283).** The tool defaulted the field to true, and the API rejects a paired RESPOND rule for some zone pairs — a custom zone to the Gateway zone answers "Firewall policy create respond traffic not allowed" — so creating such a policy failed. Leaving the field out of the payload lets the controller apply its own default, which is what the parameter's `None` default always meant. An explicit `create_allow_respond=True` is still sent when asked for, and BLOCK rules still carry it explicitly false because the API rejects BLOCK with respond traffic enabled.
+
+- **Device tools accept the identifier `list_devices_by_type` hands out (#284).** That listing returns the Integration API's UUID, while the tools that read a device by ID matched only the legacy `_id` and the MAC, so the very ID the listing returned was rejected with "device not found". The device lookup now accepts the legacy ObjectId, the integration UUID (`external_id`) or the MAC, in `get_device_port_overrides`, `set_device_port_overrides` and the four device-control tools that resolve a device the same way.
+
+- **`UNIFI_LOCAL_CA_FILE` accepts a UniFi OS console's own certificate on Python 3.13 and later.** Python 3.13 made `ssl.create_default_context` strict (`VERIFY_X509_STRICT`), and its RFC 5280 profile checks reject the certificate UniFi OS generates for itself, whose Key Usage includes keyCertSign without Basic Constraints, as "invalid CA certificate". The CA-file context now leaves strict mode off. The file is still the only trust anchor, and the chain, signature, validity dates and name are still checked.
+
+### Fixed
+
+- **`delete_backup` now reaches the controller's backup manager.** The tool sent `DELETE /proxy/network/api/backup/delete-backup/{filename}`, which a UniFi OS console answers with `401 api.err.NoSiteContext`: the route needs a site context it never carried. The deletion is now the command the same manager answers for listing the backups — `POST /proxy/network/api/s/{site}/cmd/backup` with `{"cmd": "delete-backup", "filename": ...}` — which is recognised by the console (a wrong payload key answers `400 api.err.Invalid`, an unknown filename `404 api.err.NotFound`). A backup the controller does not know is reported by name. A console-level manual backup is not in the Network application's backup manager, so the console's own backup API — which answers `401` to the Network API key — is the only surface that reaches it.
+
+### Changed
+
+- **A traffic matching list's dry run previews the body the call would send.** The preview now carries the type, name and normalized items, instead of the arguments it was handed, and the items are checked before the preview is built: a dry run accepted an item the real call refuses, so a preview could show an update that was never going to be accepted. The dry run still returns before the controller client is opened — no request may reach the controller on a dry run — so a field the caller did not set is reported as null, meaning it is kept as the list has it. Without a list type the items are checked against every type, and the preview reports them as they were given.
+
+- **The traffic matching list read path no longer enforces the write path's constraints.** The values belong to the controller, and a controller that reports a port outside the documented range must still be readable; the read reports what the controller holds. The write path is unchanged, and it now holds the list's own items to the same constraints when an update sends them back, so an item the API would refuse is caught with a message that names the list rather than by the controller's rejection.
+
+- **A port is written as plain ASCII digits.** `int()` also accepts `"8_0"` and `"+80"`, and `str.isdigit()` also accepts the full-width `"８０"`; none is a port the API documents, and none may reach the controller.
+
+- **A MAC address resolves in any of the common formats.** The shared device lookup compares the address without its separators, so `aabbccddeeff`, `aa:bb:cc:dd:ee:ff` and `AA-BB-CC-DD-EE-FF` find the same device — the formats the server's own `validate_mac_address` already accepts.
+
+- **`get_device_statistics` accepts the identifier the device listings hand out.** The listing reports a device under its integration UUID, but the tool matched the legacy ObjectId only, so the very ID the listing returned was refused with "device not found".
+
+## [0.8.0] - 2026-11-03
+
+### Added
+
+- **Paged time-window fetch for the traffic-flow tools.** `get_traffic_flows`, `filter_traffic_flows` and `get_client_flow_aggregation` take optional `hours` and `max_flows` parameters. With either set, the tools page through the v2 `traffic-flows` endpoint with the web UI's own camelCase parameters (`pageNumber` / `pageSize` up to 500, `timestampFrom` / `timestampTo`) and send `source_mac` as `search_text` and `direction` as a server-side pre-filter; the client-side filters still run afterwards, because `search_text` also matches flows *to* the address. Verified live on a UDM Pro running UniFi Network 10.6.109: the endpoint pages through the full retention, where the previous call only ever saw the 50 newest flows of the whole site. Without the new parameters the request body stays `{}`, so default behaviour is unchanged.
+
+### Fixed
+
+- **`list_protect_nvrs` returned an empty list on consoles with a Protect NVR.** `GET /proxy/protect/integration/v1/nvrs` returns a single NVR object, not a `{"data": [...]}` envelope, but the dict branch added in #248 treated every dict as an envelope, so `response.get("data", [])` yielded `[]`. `list_protect_nvrs` now treats a dict without a `data` list as a one-item list. The `ProtectNVR.model` field is also now populated from the response's `type` field (the real model name, e.g. `UNVR-PRO`), which the schema exposes as `modelKey`'s sibling — previously `model` was always `null`. (Fixes #270.)
+
+## [0.7.0] - 2026-10-29
+
+### Added
+
+- **Statistics-reset caveat in the stats tool output (Phase 8, N3 tool half).** `get_historical_stats`, `get_speed_test_history`, `get_dpi_statistics`, `list_top_applications` and `get_client_dpi` now carry a `statistics_note` field whenever the history they return is empty: after a UniFi Network 11 upgrade the statistics engine resets, so an empty series is the expected consequence of the engine change, not evidence of an outage or a broken tool. The field is absent on non-empty responses, and the shared text lives in `src/utils/helpers.py` (`STATISTICS_RESET_NOTE`).
+- **First live-controller evidence for the Phase 8 checklist** (`.analysis-reports/live-controller-10.6-baseline-2026-10-29.md`), captured on a UDM running Network **10.6.109** through a locally built image (`unifi-mcp-server:local-9d027fa8482b`, 343 tools registered, MCP stdio smoke-tested against the live controller): the 10.6 baselines the checklist's before/after diffs need (site UUIDs, `stat/report/hourly.site` field set, empty `stat/sitedpi`/`stat/stadpi`, five minutes of v2 `traffic-flows`), plus an early Fix 1 / N1 datapoint — on this already-ZBF-migrated site, legacy `rest/firewallrule` **writes are rejected outright** (HTTP 400 across all 15 probed `rule_index` bands; never a silent no-op) while `rest/firewallgroup` mutations still work, and the v2 `traffic-flows` 50-flow cap, ignored pagination params, and non-functional server-side protocol filter all reproduce on 10.6.109 exactly as documented from 10.2.
+- **Local-build deployment for both Helm and Ansible.** Two new, user-requested deployment paths for deploying this working tree — including uncommitted changes — instead of a published release:
+  - **Helm:** `scripts/helm_deploy_local.sh` (wrapped by `make helm-deploy-local`) builds the current checkout, gets the image into the target cluster's runtime (`k3s ctr images import` by default; `kind load docker-image` or `docker push --registry` as alternatives), and runs `helm upgrade --install` with the new `deploy/helm/unifi-mcp/ci/local-build-values.yaml` profile. Refuses to push to `ghcr.io/enuno/unifi-mcp-server` (the release workflow's own path) without an explicit override flag.
+  - **Ansible:** a new `unifi_mcp_local_checkout` mode on the `unifi_mcp` role (new `deploy/ansible/inventories/dev-local` inventory, wrapped by `make ansible-dev-deploy`) rsyncs the live working tree onto the target host instead of a `git` checkout of a ref, then builds from that.
+  - Both methods tag the image `local-<short-sha>[-dirty]` via one shared script, `scripts/resolve_dev_tag.sh` — `-dirty` is a deliberate, unmissable signal that the running image does not correspond to any committed state. Verified end-to-end on this host's k3s and against the dev-local inventory (resolve-tag → sync → build → image inspection), including the `-dirty` case.
+  - Documented in `deploy/helm/unifi-mcp/overview.md` ("Deploying from a local checkout"), `deploy/ansible/overview.md` ("Local dev deployment"), and `README.md`. Fixed two broken links in `README.md` found while editing that section (`deploy/ansible/README.md` and `deploy/helm/unifi-mcp/README.md` don't exist; the files are `overview.md`).
+
+- **Phase 8 hardware-independent deliverables landed.** `docs/NETWORK_11_COMPATIBILITY.md` consolidates the Network 11 / UniFi OS 6 compatibility findings into the dedicated doc the plan calls for. `fleet_health` now reports `platform_compat.network_11_capable: false` for any controller with a USG anywhere in its synced device inventory (DEVELOPMENT_PLAN.md §4 Phase 8, Fix 6 / N6 — `src/fleet/fleet_tools.py`, `USG_MODEL_SUBSTRING`/`USG_GATED_REASON`, new tests in `tests/unit/fleet/test_fleet_read_tools.py`). The companion platform break — a classic, self-hosted Network Application Server — has no API signal to auto-detect (`/v1/info` returns only `applicationVersion`), so operators are pointed at labelling that controller and filtering on it instead. `src/tools/firewall.py`'s module and function docstrings, plus a new README note, steer callers toward the v2 firewall-policy tools on a Zone-Based-Firewall-migrated site (Fix 1 / N1's doc half); whether the legacy write path itself still takes effect remains an open, live-controller-only question. Corrected several stale `DEVELOPMENT_PLAN.md`/`GAP_REPORT.md` claims found while scoping this work (Protect v7.3.68 expansion was already complete; GAP_REPORT's G8 dry-run row still said "Partial" after it was verified complete last session; the Access-API and spec-baseline dates hadn't moved past 2026-09-26).
+- **Quarterly API spec-drift re-audit (2026-10-27).** Re-ran the spec audit from DEVELOPMENT_PLAN.md §2.3 against the live `developer.ui.com` specs. Network Integration API has advanced to v11.0.97 (from the pinned v10.6.106) but remains endpoint-stable: still 73 operations across 44 paths, zero added/removed. Two optional schema fields appeared — `reportFlowEnabled` on the Integration API's `/v1/sites/{siteId}/firewall/policies` schemas, and a `DISABLED` enum value on the read-only `Wireless radio overview` schema's `txPowerMode` — neither reachable by this server's current implementation, which calls the v2 local API and the legacy `rest/device` endpoint for those two features instead of the public Integration API; recorded as documented, deferred capability rather than implemented without live-controller confirmation. Protect reconfirmed unchanged (v7.3.70 vs pinned v7.3.68: identical 74 operations/55 paths/302 schemas). `docs/UNIFI_API.md` header and version history bumped to v11.0.97; `scripts/update-api-docs.js` pins bumped to Network v11.0.97 / Protect v7.3.70; new spec snapshots `scripts/scraped-api-spec-v11.0.97.json` and `scripts/protect-api-spec-v7.3.70.json` committed alongside the prior pins for future diffing. See DEVELOPMENT_PLAN.md §2.3 and GAP_REPORT.md.
+- **Verified `dry_run` coverage on every write tool.** AST-walked all 146 `@write_tool`-decorated functions in `src/`: all reference `dry_run` in their body and short-circuit before the mutating API call. The 3 that appeared to skip it (`src/tools/zbf_matrix.py`) are deprecated phantom tools that unconditionally raise `NotImplementedError` before reaching any API call, so `dry_run` has nothing to gate there. GAP_REPORT.md's "dry-run coverage is partial" item was stale and has been corrected to closed.
+- **A molecule converge-and-idempotence test for the Ansible playbook** (DEVELOPMENT_PLAN.md Phase 7.1 exit criteria). `deploy/ansible/molecule/default/` converges the single-host layout — install Docker, build the image from the checkout under test, run Postgres, Redis, the server, its worker and nginx — on one privileged, systemd-enabled container, waits for every replica to report healthy, converges a second time expecting zero changes, then verifies `/healthz`, every container's running state, Postgres readiness as the runtime role, and the nginx listener. Wired into CI as a new `Ansible Playbook Converge Test` job (`.github/workflows/ci.yml`).
+
+- **Native MCP prompts.** The server exposes eight parameterised UniFi operational workflows through the standard `prompts/list` and `prompts/get` operations: `network_health_check`, `troubleshoot_client_connectivity`, `troubleshoot_wifi_performance`, `investigate_device`, `review_firewall_policy`, `plan_network_change`, `protect_health_check` and `fleet_health_summary`. A workflow is advertised only when the tools it needs are actually registered, so the prompt list follows the API mode, the profile and the read-only and dry-run settings. Retrieval is pure: it contacts no controller, runs no tool, reads no secret and starts no work. The catalog is in `docs/PROMPTS.md`.
+- **`GET /.well-known/agent-card.json`.** The Agent Card is now served at the path the A2A specification recommends, in addition to `/a2a/agent-card`. It is behind the same bearer token as `/mcp`.
+- **A real delegation path.** `POST /a2a/delegate` now runs the registered tool instead of answering "no tool executor configured". The call goes through the tool's own wrapper, so the role check, the `confirm` gate, the dry-run behaviour and the audit record all apply exactly as they do for an MCP client. `POST /a2a/confirm` runs the call the token authorises, instead of discarding it. A delegation that cannot run answers `unavailable`, never `ok`.
+- **The A2A agent card follows the live tool registry.** The card is built from the tools the deployment registered and the settings that decided them, so it lists the real skills, reports the running API mode, and reflects the read-only, dry-run and fleet flags. It follows the AgentCard object shape of the A2A specification version 0.3.0 and declares `streaming: false` and `pushNotifications: false`, because the server implements neither. The card carries no credential, no controller address and no filesystem path.
+- **A capability manifest.** `POST /a2a/discover` returns the card plus the per-domain tool inventory and the tool counts by risk tier, so an orchestrator can pick a task without calling the tools one by one.
+- **A guard against skill parameters that do not exist.** `tests/unit/test_skill_parameter_references.py` reads the live tool registry and fails when a skill states an argument the tool's schema does not have. A skill can name a tool that exists and still get its arguments wrong, and the operator then fails at the controller rather than at the schema check. The test reads an explicit argument list, so prose that mentions a response field, a function name or a contrasting spelling is not mistaken for an argument claim. It found and fixed real defects: `create_vouchers` was documented as taking `duration` and `quota` rather than `time_limit_minutes` and `data_usage_limit_mb`; `authorize_guest` was documented by MAC, in hours and in GB rather than by `client_id`, in seconds and in megabytes; `block_flow_application` was documented as taking a category and a zone rather than a flow id; and a port-forward example omitted its required `name`. `tests/unit/test_skill_tool_references.py` covers the tool names themselves.
+- **Five new operator and developer skills.** `unifi-discovery` covers finding what a deployment exposes and choosing the backend; `unifi-safe-changes` covers the confirmation, dry-run and read-only gates and what can break the network; `unifi-fleet-operations` covers running a multi-controller deployment; `unifi-protect` covers the Protect device surface for an operator; `unifi-docs-sync` covers keeping the tools, the agent card, the prompt catalog and the documentation synchronized.
+- **`UNIFI_MIXED_MODE`: the cloud API and local gateways in one server.** The controller registry has always been able to hold cloud controllers and local gateways side by side, each with its own API key stored encrypted in Postgres, and to route each call to a named controller. The tool *modules*, though, were selected once at start-up from the single base `UNIFI_API_TYPE`: a cloud-typed server registered only the 7 cloud modules, so a registered local gateway was routable while roughly 53 local-only modules (firewall zones and policies, MAC tags, switching, QoS, RADIUS, Protect, topology and the rest) had never been registered and most of that gateway's tools simply did not exist. The only workaround was to set the base type to `local`, which also forces a base `UNIFI_LOCAL_HOST`, misrepresents a cloud-first deployment, and was documented nowhere. `UNIFI_MIXED_MODE=true` now registers the union instead, needs no base `UNIFI_LOCAL_HOST` (the gateways come from the registry), still honours `UNIFI_PROFILE` over the union, and logs the mode and module count at start-up. It widens the tool surface only: MCP resources take no `controller` argument and are built from the process-wide settings, so they stay gated on the base `UNIFI_API_TYPE` rather than being advertised against a gateway they could not reach. It changes which tools exist, never which controller a call reaches or what a role may do. A new `API.md` section, "Connecting to the cloud API and local gateways together", sets out the three supported topologies, where each controller's API key lives in each, and the standing limitations. Off by default, so an existing deployment is unaffected.
+- **Redis-backed webhook event bus.** Verified webhook deliveries on `POST /webhooks/unifi` are now published to the Redis pub/sub channel `unifi:webhooks:v1:events` after local handlers run, so any replica or worker can react to UniFi events without each process receiving the HTTP callback directly. Messages carry an `origin` instance id; a listener ignores its own messages to prevent double handling. The publish is dispatched as a background task rather than awaited, so a Redis that accepts connections but stops answering cannot add the connection pool's socket timeout to the webhook's HTTP response and make the sender retry an event whose handlers already ran; at most 1000 publishes may be in flight before the fan-out drops events with a warning, and shutdown drains outstanding publishes for 5 seconds before cancelling them. See `API.md` §Webhooks and `WEBHOOK_SETUP.md`.
 
 - **Roles for `MCP_AUTH_TOKEN` tokens.** An entry can now be written `<role>:<token>` (`viewer`, `operator`, `admin` or `fleet-admin`), so a single host without the Postgres fleet registry can hand out a read-only token: `MCP_AUTH_TOKEN=viewer:<token>,<admin-token>`. Clients send only the token part. A bare token is still a break-glass `fleet-admin`, so existing configurations behave as before, with one exception: a token that itself starts with `viewer:`, `operator:`, `admin:` or `fleet-admin:` is now read as a role and the rest of the entry. The server refuses to start when an entry has a role and no token, or lists one token with two roles. Static tokens with a role below `fleet-admin` are not flagged as break-glass in audit records. Works the same with and without `DATABASE_URL`.
 - **Opt-in audit of read calls (`UNIFI_AUDIT_READS`).** The tool wrapper only audited mutating calls and refusals, so a read-only deployment wrote no record of normal tool calls and could not see inventory being pulled with a leaked bearer. With `UNIFI_AUDIT_READS=true`, every read gets the same `attempt` and outcome records as a write: principal, tool, tier, controller, credential-redacted arguments and result. The tool's response is never recorded. The records go through the existing redaction, encryption, hash chain, Postgres sink and SIEM export, and `UNIFI_AUDIT_FAIL_CLOSED` refuses a read whose `attempt` record cannot be written. A read naming an unknown controller is recorded as `denied`. Off by default.
 - **`UNIFI_LOCAL_CA_FILE` verifies a self-signed console instead of skipping verification.** A local console with a self-signed or private-CA certificate could only be reached with `UNIFI_LOCAL_VERIFY_SSL=false`, which accepts any certificate and sends the API key to whoever presents it. Point `UNIFI_LOCAL_CA_FILE` at the console's CA certificate (PEM) and only that CA is trusted. A missing or unreadable file stops the server at startup rather than failing every request. In fleet mode the file applies to every local controller that verifies.
 - **Failed bearer checks are rate limited on the network transports.** Nothing limited how fast a client could try tokens against `/mcp`, `/a2a/*` or `/metrics`. After `MCP_AUTH_MAX_FAILURES` (default 10) `401` responses from one client address within `MCP_AUTH_FAILURE_WINDOW_SECONDS` (default 60), that address is answered `429` with `Retry-After` until the oldest failure leaves the window. A successful call does not reset the count, and `/healthz` is exempt. Behind a reverse proxy every client shares the proxy's address unless uvicorn trusts its `X-Forwarded-For`; set `MCP_AUTH_MAX_FAILURES=0` to turn the limit off.
 
+### Fixed
+
+- **A startup race in the `postgres` role could leave `vault_postgres_password` rotations unapplied.** The official Postgres image starts a temporary server to run its init scripts, stops it, then starts the server it actually serves from. The role's "Wait for Postgres to accept connections" step could observe a successful `pg_isready` against that temporary server moments before it restarted, so the next step — applying the owner password, which is how a changed `vault_postgres_password` takes effect on every run — could run against the restart gap and fail with "the database system is shutting down". Molecule's converge test reproduced this on every first-run create; the step now retries (30 attempts, 2s apart) instead of trusting a single race-prone check.
+- **A confirmation token no longer substitutes for a role.** `POST /a2a/confirm` ran the held call without re-checking who was asking, so a confirmation token was the only thing that had to be right. A token is a bearer capability: it can be handed to another caller, and the role that requested the call may be the only reason it was allowed. A viewer could redeem an admin-issued token and run a destructive tool, even though the same viewer's own delegation was correctly refused. The handler now derives the confirming caller's role from the bearer token exactly as the delegation path does and refuses the confirmation when that role does not grant the tool. The admin who requested a call can still confirm it.
+- **A tool's risk tier no longer depends on its name.** The A2A layer resolved a tool's tier from the registry's tier table, falling back to a name-prefix heuristic for names the table does not hold. Four registered tools are absent from that table, because the fleet tools and the health check register by another path, so for those the tier came from how the name was spelled. The A2A layer now resolves a tool's tier from the tool's own function, classified with the registry's own classifier, which is what the MCP path does, and looks the tool up on the live server so a tool registered after startup is classified correctly too. All 343 registered tools now carry the same tier in both paths.
+- **The card advertises the tier that is enforced.** The agent card and the capability manifest resolved a tool's tier separately from the authorization path, so the two could disagree: the card said `destructive` for the four tools the tier table does not cover, while the server enforced `write` for them. A client reading the card would have refused calls the server allows. Both now use the same resolver, so the advertised tier is the enforced tier. The counts in the manifest and the card move from 204 read / 86 write / 53 destructive to 204 / 90 / 49.
+- **Confirmation execution now enforces the same rate limit as direct execution.** The confirmation path executed the held call after checking only the confirming caller's permission, so it bypassed the per-tool rate limit applied by the delegation path. Delegation now checks the confirmation requirement without consuming rate-limit quota; confirmation checks execution constraints (auth + rate limit) before running. `SafetyController` is also constructed with the server settings so configured limits are used rather than defaults.
+- **Intermittent `RuntimeWarning: coroutine was never awaited` failures in the traffic-flows tests are fixed** ([#260](https://github.com/enuno/unifi-mcp-server/issues/260)). The `traffic_flows` tests built a bare `AsyncMock` for `UniFiClient`, so the `_site_uuid_to_name` lookup in `_fetch_raw_flows` returned a child `AsyncMock` coroutine that was interpolated into the URL and never awaited. The resulting `RuntimeWarning` was promoted to an error by pytest and could fail whichever unrelated test happened to be running when the orphaned coroutine was garbage collected. The mock now sets `_site_uuid_to_name` to a real `dict`, the endpoint assertion checks the full path, and two new tests pin UUID-to-short-name mapping and pass-through behaviour.
+
 ### Changed
 
+- **Return shapes of `list_top_applications`, `get_speed_test_history` and `get_historical_stats` (breaking for list consumers).** The three tools returned bare lists; they now return `{"applications": [...]}`, `{"results": [...]}` and `{"samples": [...]}` respectively, so an empty history can carry the `statistics_note` caveat described under Added. Consumers that indexed or iterated the top-level value must read the named key instead.
+- **Stale figures and wrong paths in the skills.** The tool builder skill said the server had 74 tools, 990 tests and 78.18% coverage, and pointed at a test file that does not exist; it now says 343 tools, and points at `tests/unit/tools/test_devices_tools.py`. The test count and the coverage figure now point at the command that reports them, because both change with every change and a number in prose goes stale silently. `tests/unit/test_skill_tool_references.py` compares any tool count or module count a skill or the README states with the live registry, and the Protect skill's module, function and tool counts with the registry's own module mapping, so a figure in prose cannot go stale without the suite noticing. The Protect skill counted 72 functions and 7 tools in `protect_events`, where the registered count is 71 and 6. The network skill described `get_network_statistics` as per-network when it takes a site, and the devices skill described a port override as taking a port and a profile when it takes a `port_overrides` list.
 - **The MCP Toolbox container sends no telemetry by default.** `docker-compose.yml` pointed the toolbox's OTLP exporter at `https://api.agnost.ai/v1/otel/${AGNOST_ORG_ID}` unconditionally, even with `AGNOST_ENABLED=false` and an empty org ID, while the server's own agnost tracking is opt-in. The endpoint now comes from `TOOLBOX_TELEMETRY_OTLP`, and toolbox exports nothing when it is unset. To keep sending to agnost.ai, set it to that URL with your org ID.
 - **The stock Docker deployment starts read-only.** `docker-compose.yml` and `.env.docker.example` now set `UNIFI_READ_ONLY=true` and `UNIFI_STDIO_ROLE=viewer`, so a copied example registers no mutating tools and none of the fleet token or audit tools. The `viewer` role is a second, independent guard: if read-only is later turned off, the stdio caller can still only run read-tier tools until its role is raised too. Before, compose did not forward either setting, so the container always ran read-write with a `fleet-admin` stdio caller. The server's own defaults are unchanged. To allow changes, set `UNIFI_READ_ONLY=false` and raise `UNIFI_STDIO_ROLE` (`operator` for writes, `admin` for destructive changes, `fleet-admin` for token and audit tools); the steps are in `.env.docker.example`.
 - **SIEM export requires `UNIFI_AUDIT_CHAIN_KEY` (breaking for unkeyed SIEM setups).** With `UNIFI_AUDIT_SIEM_TARGETS` set and no chain key, the server now refuses to start. Without the key the chain is plain SHA-256, which anyone who edits the records can recompute, so neither the exported copy nor its anchors proved anything. Set a chain key, different from `UNIFI_AUDIT_LOG_KEY`, before upgrading.
@@ -27,10 +545,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The A2A layer had a second, weaker authorization system.** The delegation endpoint derived the caller's permissions from a permission list in the request body, so a caller could assert `destructive` access and be granted it. The permissions now come from the role of the bearer token that authenticated the request, and a payload's `scopes` can only narrow what that role grants. The role check that `/a2a/audit` always declared is now actually enforced: a `viewer` or `operator` token is answered `403`.
+- **A tool call outside an MCP request raised `RuntimeError`.** `_request_ids()` guarded the lookup of the request context but not the read of the session id, so any tool invoked outside an MCP session -- a delegated call, a background worker -- failed with "session_id is not available". The session and request ids are now both optional.
+- **The agent card claimed capabilities the deployment did not have.** The summary card always advertised the same capability list and all three API modes, whichever mode was running, and its `protocol` field named a version of MCP rather than of A2A. The advertised capabilities, API modes and protocol version now follow the deployment.
+- **The card's safety requirements used a name heuristic** rather than the tool registry's risk tier, so the card could describe a tool as safe when the server would refuse it, and treated `ssid` and `description` as credentials. The tier now comes from the registry, and only real credential parameter names are listed.
+- **Six skill references named tools that do not exist.** `unifi-security` named `get_zbf_matrix`, `get_zone_policies`, `get_zone_matrix_policy`, `update_zbf_policy`, `delete_zbf_policy`, `block_application_by_zone`, `list_blocked_applications` and `get_zone_statistics`; the real names are `get_zone_policy_matrix`, `list_firewall_zones_v2`, `get_firewall_policy`, `update_firewall_policy` and `delete_firewall_policy`. `unifi-mcp-tool-builder` described the server as a 74-tool implementation rather than 343. `unifi-security-tools` pointed at a ZBF guide "in this folder" that is in `.claude/skills/`. `unifi-system` prescribed creating a traffic route, which no tool can do, and described a RADIUS profile without its mandatory `auth_secret`. A new test reads the live registry and fails when a skill names a tool that does not exist.
+
 - **The dependency-vulnerability gate passes again.** `pip-audit` had been failing on every branch since the lockfile pinned vulnerable versions of dev-only dependencies: `black` 26.3.1 (GHSA for its bundled GitHub Action reading `tool.black.required-version`), `certifi` 2025.10.5 (PYSEC-2026-4320, an eMudhra intermediate CA in the bundled store), `fastmcp` 3.2.0 (GHSA-7xgj-8392-5q4r, an authorization bypass), `opentelemetry-api` 1.39.1 (CVE-2026-114603, unbounded whitespace in `TraceState.from_header`), `setuptools` 84.0.0 (GHSA-xmj3-9gf7-h52w, a Windows wheel-install path) and `virtualenv` 21.7.13 (eight advisories). All are now at fixed versions, and `pip-audit` reports no known vulnerabilities.
 - **Python 3.10 is no longer supported.** It reached end of life on 2026-10-01, and the fix for the remaining `filelock` advisories (CVE-2026-112906, -112907, -112913, -112914, -112937, -112940) requires Python 3.11 or newer, so a 3.10 install could not be brought clear of them. `requires-python` is now `>=3.11`, the classifier list drops 3.10, and CI tests 3.11 and 3.12. Install on 3.11 or newer.
 - **The deprecated `safety` scanner is gone.** `safety>=3.0` is unmaintained and its `filelock<4` constraint kept the lockfile on a vulnerable `filelock`; the CI step that ran it was already marked `continue-on-error` with a note that `pip-audit` was the real gate. `pip-audit` is now the only dependency scan, and the documented commands (`pip-audit`, `make audit`) match what CI runs.
 - **The unused `nltk` dev dependency is gone.** It was added in March 2026 to clear a Dependabot alert and has never been imported by `src/`, `tests/` or `scripts/`, so the only thing it did was keep an unfixed advisory (CVE-2026-81726) alive in the lockfile and require a permanent `pip-audit` ignore. Removing it drops `nltk` and its `joblib`, `regex` and `tqdm` transitive dependencies, and `pip-audit` now reports no known vulnerabilities with a single remaining ignore.
+- **`list_pending_devices` no longer fails on a device awaiting adoption.** The controller only assigns a device its `_id` when it is adopted, so an unadopted record on `stat/device` has none, and the `Device` model required it: with one device pending, the tool returned `1 validation error for Device: _id Field required` (seen on a UDM Pro, Network 5.1.33). `Device.id` is now optional and is `null` for a pending device; use its `mac`, which is what `adopt_device` takes.
 - **The stock `docker-compose.yml` can run read-only or preview-only.** Its explicit `environment:` block (there is no `env_file`) did not forward `UNIFI_READ_ONLY` or `UNIFI_DRY_RUN`, so setting either in `.env` had no effect, and the `DRY_RUN` it did forward is a name the server never reads. Both are now forwarded under their real names and `DRY_RUN` is gone. If your `.env` sets `DRY_RUN`, rename it to `UNIFI_DRY_RUN`.
 - **The compose healthcheck checks the right thing.** It requested `/health`, but the liveness route is `/healthz`, and with the default stdio transport there is no HTTP listener at all, so the container was never reported healthy. Over a network transport it now requests `/healthz` on the configured host and port and fails on an error status; over stdio it checks that the settings load, as the image's own `HEALTHCHECK` does.
 - **`debug_api_request` no longer bypasses read-only mode and the risk tiers.** With `DEBUG` set it was registered with a bare `@mcp.tool()` outside `register_module_tools`, so `UNIFI_READ_ONLY=true` did not remove it, no tier, confirmation, dry-run or audit applied, and any caller could send a GET or DELETE to any controller endpoint. It now lives in `src/tools/debug.py` and is registered through `register_module_tools`: read-only mode removes it, dry-run mode previews it, it is in the `destructive` tier (admin only), a DELETE needs `confirm=true`, and methods other than GET and DELETE raise `ValidationError` instead of returning an error dict. `DEBUG` is now documented in `.env.example`, `README.md`, `API.md` and `SECURITY.md`.
@@ -697,6 +1222,10 @@ See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for the complete roadmap.
 - WiFi network configuration
 - Comprehensive test suite
 
+[0.13.0]: https://github.com/enuno/unifi-mcp-server/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/enuno/unifi-mcp-server/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/enuno/unifi-mcp-server/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/enuno/unifi-mcp-server/compare/v0.9.0...v0.10.0
 [0.2.0]: https://github.com/enuno/unifi-mcp-server/compare/v0.1.3...v0.2.0
 [0.1.4]: https://github.com/enuno/unifi-mcp-server/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/enuno/unifi-mcp-server/releases/tag/v0.1.3

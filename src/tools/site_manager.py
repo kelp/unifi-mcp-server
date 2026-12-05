@@ -3,6 +3,8 @@
 from functools import wraps
 from typing import Any, cast
 
+from pydantic import BaseModel, ValidationError
+
 from ..api.site_manager_client import SiteManagerClient
 from ..config import Settings
 from ..models.site_manager import (
@@ -10,6 +12,8 @@ from ..models.site_manager import (
     CrossSiteSearchResult,
     CrossSiteStatistics,
     InternetHealthMetrics,
+    SDWANConfig,
+    SDWANConfigStatus,
     SiteHealthSummary,
     SiteInventory,
     SitePerformanceMetrics,
@@ -17,8 +21,10 @@ from ..models.site_manager import (
     VersionControl,
 )
 from ..utils import get_logger, sanitize_log_message
-from ..utils.exceptions import ResourceNotFoundError, ValidationError
+from ..utils.exceptions import APIError, ResourceNotFoundError
+from ..utils.exceptions import ValidationError as ToolValidationError
 from ..utils.tool_kind import read_tool
+from ..utils.validators import validate_path_segment
 
 logger = get_logger(__name__)
 
@@ -76,35 +82,26 @@ async def list_all_sites_aggregated(settings: Settings) -> list[dict[str, Any]]:
 
 @read_tool
 @require_site_manager
-async def get_internet_health(settings: Settings, site_id: str | None = None) -> dict[str, Any]:
+async def get_internet_health(
+    settings: Settings, site_id: str | None = None
+) -> dict[str, Any] | list[dict[str, Any]]:
     """Get internet health metrics across sites.
 
     Args:
         settings: Application settings
-        site_id: Optional site identifier. If None, returns aggregate metrics.
+        site_id: Optional site identifier. If None, returns one entry per site.
 
     Returns:
-        Internet health metrics
+        Latest reported ISP metric for each matching site. No speed test is run.
     """
     async with SiteManagerClient(settings) as client:
         logger.info(sanitize_log_message(f"Retrieving internet health metrics (site_id={site_id})"))
 
-        try:
-            response = await client.get_internet_health(site_id)
-            if isinstance(response, list):
-                data = response[0] if response else {}
-            else:
-                _raw = response.get("data", response)
-                data = _raw[0] if isinstance(_raw, list) else _raw
-
-            return InternetHealthMetrics(**data).model_dump()
-        except ResourceNotFoundError:
-            logger.warning("internet/health endpoint not available on this Site Manager API")
-            return {
-                "error": "internet/health endpoint not available",
-                "site_id": site_id,
-                "status": "unknown",
-            }
+        response = await client.get_internet_health(site_id)
+        data = response.get("data", response) if isinstance(response, dict) else response
+        if isinstance(data, list):
+            return [InternetHealthMetrics(**metric).model_dump() for metric in data]
+        return InternetHealthMetrics(**data).model_dump()
 
 
 @read_tool
@@ -112,41 +109,28 @@ async def get_internet_health(settings: Settings, site_id: str | None = None) ->
 async def get_site_health_summary(
     settings: Settings, site_id: str | None = None
 ) -> dict[str, Any] | list[dict[str, Any]]:
-    """Get health summary for all sites or a specific site.
+    """Get device availability and reported site statistics.
+
+    Status reflects online device counts only. Reported internet issue entries
+    do not establish that an issue is active now.
 
     Args:
         settings: Application settings
         site_id: Optional site identifier. If None, returns summary for all sites.
 
     Returns:
-        Health summary
+        Device availability, WAN uptime, and separately reported issue entries
     """
     async with SiteManagerClient(settings) as client:
         logger.info(sanitize_log_message(f"Retrieving site health summary (site_id={site_id})"))
 
-        try:
-            response = await client.get_site_health(site_id)
-            # Client now auto-unwraps the "data" field, so response is the actual data
-            data = response
-
-            if site_id:
-                if isinstance(data, list):
-                    data = data[0] if data else {}
-                return SiteHealthSummary(**data).model_dump()
-            else:
-                # Multiple sites - response is already a list or dict with sites
-                summaries = data.get("sites", []) if isinstance(data, dict) else data
-                return [SiteHealthSummary(**summary).model_dump() for summary in summaries]
-        except ResourceNotFoundError:
-            logger.warning("sites/health endpoint not available on this Site Manager API")
-            if site_id:
-                return {
-                    "error": "sites/health endpoint not available",
-                    "site_id": site_id,
-                    "status": "unknown",
-                }
-            else:
-                return []
+        response = await client.get_site_health(site_id)
+        if site_id:
+            if not isinstance(response, dict):
+                raise APIError("Unexpected Site Manager site summary response")
+            return SiteHealthSummary(**response).model_dump()
+        summaries = response.get("sites", []) if isinstance(response, dict) else response
+        return [SiteHealthSummary(**summary).model_dump() for summary in summaries]
 
 
 @read_tool
@@ -163,36 +147,23 @@ async def get_cross_site_statistics(settings: Settings) -> dict[str, Any]:
     async with SiteManagerClient(settings) as client:
         logger.info("Retrieving cross-site statistics")
 
-        # Get all sites with health
-        sites_response = await client.list_sites()
-        sites_data = (
-            sites_response
-            if isinstance(sites_response, list)
-            else sites_response.get("data", sites_response.get("sites", []))
-        ) or []
-
-        try:
-            health_response = await client.get_site_health()
-            health_data = (
-                health_response
-                if isinstance(health_response, list)
-                else health_response.get("data", health_response)
-            )
-        except ResourceNotFoundError:
-            logger.warning("sites/health endpoint not available; returning partial statistics")
-            health_data = []
+        health_response = await client.get_site_health()
+        health_data = (
+            health_response
+            if isinstance(health_response, list)
+            else health_response.get("data", health_response)
+        )
 
         # Aggregate statistics
-        total_sites = len(sites_data)
+        total_sites = len(health_data) if isinstance(health_data, list) else 0
         sites_healthy = 0
         sites_degraded = 0
         sites_down = 0
+        sites_unknown = 0
+        totals_complete = True
         total_devices = 0
         devices_online = 0
         total_clients = 0
-        total_bandwidth_up_mbps = 0.0
-        total_bandwidth_down_mbps = 0.0
-
         site_summaries: list[SiteHealthSummary] = []
         if isinstance(health_data, list):
             for health in health_data:
@@ -203,22 +174,29 @@ async def get_cross_site_statistics(settings: Settings) -> dict[str, Any]:
                     sites_degraded += 1
                 elif status == "down":
                     sites_down += 1
+                else:
+                    sites_unknown += 1
 
                 site_summaries.append(SiteHealthSummary(**health))
-                total_devices += health.get("devices_total", 0)
-                devices_online += health.get("devices_online", 0)
-                total_clients += health.get("clients_active", 0)
+                if any(
+                    health.get(key) is None
+                    for key in ("devices_total", "devices_online", "clients_active")
+                ):
+                    totals_complete = False
+                total_devices += health.get("devices_total") or 0
+                devices_online += health.get("devices_online") or 0
+                total_clients += health.get("clients_active") or 0
 
         return CrossSiteStatistics(
             total_sites=total_sites,
             sites_healthy=sites_healthy,
             sites_degraded=sites_degraded,
             sites_down=sites_down,
+            sites_unknown=sites_unknown,
+            totals_complete=totals_complete,
             total_devices=total_devices,
             devices_online=devices_online,
             total_clients=total_clients,
-            total_bandwidth_up_mbps=total_bandwidth_up_mbps,
-            total_bandwidth_down_mbps=total_bandwidth_down_mbps,
             site_summaries=site_summaries,
         ).model_dump()
 
@@ -336,8 +314,8 @@ async def get_site_inventory(
 async def compare_site_performance(settings: Settings) -> dict[str, Any]:
     """Compare performance metrics across all sites.
 
-    Analyzes uptime, latency, bandwidth, and health status to identify
-    best and worst performing sites.
+    Combines reported WAN uptime and ISP metrics with device availability.
+    Issue entries are reported separately and may not be active now.
 
     Args:
         settings: Application settings
@@ -348,17 +326,12 @@ async def compare_site_performance(settings: Settings) -> dict[str, Any]:
     async with SiteManagerClient(settings) as client:
         logger.info("Comparing performance across sites")
 
-        # Get site health data
-        try:
-            health_response = await client.get_site_health()
-            health_data = (
-                health_response
-                if isinstance(health_response, list)
-                else health_response.get("data", health_response)
-            )
-        except ResourceNotFoundError:
-            logger.warning("sites/health endpoint not available")
-            health_data = []
+        health_response = await client.get_site_health()
+        health_data = (
+            health_response
+            if isinstance(health_response, list)
+            else health_response.get("data", health_response)
+        )
 
         # Get internet health data for bandwidth/latency
         try:
@@ -369,7 +342,7 @@ async def compare_site_performance(settings: Settings) -> dict[str, Any]:
                 else internet_response.get("data", internet_response)
             )
         except ResourceNotFoundError:
-            logger.warning("internet/health endpoint not available")
+            logger.warning("ISP metrics endpoint unavailable; comparing site statistics only")
             internet_data = []
 
         site_metrics: list[SitePerformanceMetrics] = []
@@ -380,10 +353,14 @@ async def compare_site_performance(settings: Settings) -> dict[str, Any]:
                 site_id = health.get("site_id", "")
 
                 # Calculate device online percentage
-                devices_total = health.get("devices_total", 0)
-                devices_online = health.get("devices_online", 0)
+                devices_total = health.get("devices_total")
+                devices_online = health.get("devices_online")
                 device_online_pct = (
-                    (devices_online / devices_total * 100) if devices_total > 0 else 0.0
+                    devices_online / devices_total * 100
+                    if devices_total is not None
+                    and devices_total > 0
+                    and devices_online is not None
+                    else None
                 )
 
                 # Find matching internet health data
@@ -405,10 +382,14 @@ async def compare_site_performance(settings: Settings) -> dict[str, Any]:
                     avg_bandwidth_down_mbps=(
                         internet_health.get("bandwidth_down_mbps") if internet_health else None
                     ),
-                    uptime_percentage=health.get("uptime_percentage", 0.0),
+                    uptime_percentage=health.get("uptime_percentage"),
                     device_online_percentage=device_online_pct,
-                    client_count=health.get("clients_active", 0),
-                    health_status=health.get("status", "down"),
+                    client_count=health.get("clients_active"),
+                    health_status=health.get("status", "unknown"),
+                    health_status_source=health.get("status_source"),
+                    health_status_reason=health.get("status_reason"),
+                    reported_internet_issue_count=health.get("reported_internet_issue_count"),
+                    reported_internet_issue_types=health.get("reported_internet_issue_types"),
                 )
                 site_metrics.append(metrics)
 
@@ -417,22 +398,20 @@ async def compare_site_performance(settings: Settings) -> dict[str, Any]:
         best_site = None
         worst_site = None
 
-        if site_metrics:
-            # Sort by uptime (primary) and device online percentage (secondary)
+        ranked_sites = [site for site in site_metrics if site.uptime_percentage is not None]
+        if ranked_sites:
+            # Sort by reported uptime, then known device availability.
             sorted_sites = sorted(
-                site_metrics,
-                key=lambda s: (s.uptime_percentage, s.device_online_percentage),
+                ranked_sites,
+                key=lambda s: (s.uptime_percentage or 0, s.device_online_percentage or 0),
                 reverse=True,
             )
             best_site = sorted_sites[0] if sorted_sites else None
             worst_site = sorted_sites[-1] if sorted_sites else None
 
         # Calculate average uptime
-        avg_uptime = (
-            sum(m.uptime_percentage for m in site_metrics) / len(site_metrics)
-            if site_metrics
-            else 0.0
-        )
+        uptimes = [m.uptime_percentage for m in site_metrics if m.uptime_percentage is not None]
+        avg_uptime = sum(uptimes) / len(uptimes) if uptimes else None
 
         # Calculate average latency (excluding None values)
         latencies = [m.avg_latency_ms for m in site_metrics if m.avg_latency_ms is not None]
@@ -580,7 +559,7 @@ _ISP_DURATIONS = {"5m": {"24h"}, "1h": {"7d", "30d"}}
 
 def _validate_isp_interval(interval: str) -> None:
     if interval not in _ISP_DURATIONS:
-        raise ValidationError(f"interval must be '5m' or '1h', got {interval!r}")
+        raise ToolValidationError(f"interval must be '5m' or '1h', got {interval!r}")
 
 
 def _unwrap_data(response: Any) -> Any:
@@ -622,10 +601,12 @@ async def get_isp_metrics(
     _validate_isp_interval(interval)
     if duration is not None:
         if begin_timestamp is not None or end_timestamp is not None:
-            raise ValidationError("duration cannot be used with begin_timestamp or end_timestamp")
+            raise ToolValidationError(
+                "duration cannot be used with begin_timestamp or end_timestamp"
+            )
         if duration not in _ISP_DURATIONS[interval]:
             allowed = ", ".join(sorted(_ISP_DURATIONS[interval]))
-            raise ValidationError(f"duration for interval {interval} must be one of: {allowed}")
+            raise ToolValidationError(f"duration for interval {interval} must be one of: {allowed}")
 
     async with SiteManagerClient(settings) as client:
         logger.info(sanitize_log_message(f"Retrieving {interval} ISP metrics (site={site_id})"))
@@ -710,6 +691,35 @@ def _unwrap_object(response: Any) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+# SD-WAN Configuration Tools (added 2026-02-16)
+def _sdwan_object(data: Any, label: str, *, status: bool = False) -> dict[str, Any]:
+    """Reject non-contract objects while preserving optional nested/unknown fields."""
+    if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+        raise APIError(f"Unexpected SD-WAN {label} response")
+    if status:
+        if not (
+            isinstance(data.get("generateStatus"), str)
+            or isinstance(data.get("hubs"), list)
+            or isinstance(data.get("spokes"), list)
+        ):
+            raise APIError(f"Unexpected SD-WAN {label} response")
+    elif not (
+        data["id"].strip()
+        and isinstance(data.get("name"), str)
+        and isinstance(data.get("type"), str)
+    ):
+        raise APIError(f"Unexpected SD-WAN {label} response")
+    return data
+
+
+def _sdwan_validate(model: type[BaseModel], data: dict[str, Any], label: str) -> dict[str, Any]:
+    """Present upstream schema drift as a bounded API failure, not a successful result."""
+    try:
+        return model.model_validate(data).model_dump(exclude_unset=True)
+    except ValidationError as exc:
+        raise APIError(f"Unexpected SD-WAN {label} response") from exc
+
+
 @read_tool
 @require_site_manager
 async def list_sdwan_configs(settings: Settings) -> list[dict[str, Any]]:
@@ -723,15 +733,18 @@ async def list_sdwan_configs(settings: Settings) -> list[dict[str, Any]]:
     """
     async with SiteManagerClient(settings) as client:
         logger.info("Retrieving SD-WAN configurations")
-
-        try:
-            response = await client.list_sdwan_configs()
-        except ResourceNotFoundError:
-            logger.warning("sd-wan-configs endpoint not available on this Site Manager API")
-            return []
-
-    data = _unwrap_data(response)
-    return [c for c in data if isinstance(c, dict)] if isinstance(data, list) else []
+        response = await client.list_sdwan_configs()
+        data = response if isinstance(response, list) else response.get("data")
+        if not isinstance(data, list):
+            raise APIError("Unexpected SD-WAN configuration list response")
+        return [
+            _sdwan_validate(
+                SDWANConfig,
+                _sdwan_object(item, "configuration list item"),
+                "configuration list item",
+            )
+            for item in data
+        ]
 
 
 @read_tool
@@ -747,11 +760,16 @@ async def get_sdwan_config(settings: Settings, config_id: str) -> dict[str, Any]
         SD-WAN configuration: ``id``, ``name``, ``type``, ``variant``
         (distributed, failover, single), ``settings``, ``hubs[]``, ``spokes[]``
     """
+    config_id = validate_path_segment(config_id, "config_id")
     async with SiteManagerClient(settings) as client:
         logger.info(sanitize_log_message(f"Retrieving SD-WAN configuration: {config_id}"))
         response = await client.get_sdwan_config(config_id)
-
-    return _unwrap_object(response)
+        data = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(data, dict):
+            raise APIError("Unexpected SD-WAN configuration detail response")
+        return _sdwan_validate(
+            SDWANConfig, _sdwan_object(data, "configuration detail"), "configuration detail"
+        )
 
 
 @read_tool
@@ -767,11 +785,18 @@ async def get_sdwan_config_status(settings: Settings, config_id: str) -> dict[st
         Deployment status: ``id``, ``fingerprint``, ``updatedAt``, ``hubs[]``
         with per-hub progress and errors
     """
+    config_id = validate_path_segment(config_id, "config_id")
     async with SiteManagerClient(settings) as client:
         logger.info(sanitize_log_message(f"Retrieving SD-WAN configuration status: {config_id}"))
         response = await client.get_sdwan_config_status(config_id)
-
-    return _unwrap_object(response)
+        data = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(data, dict):
+            raise APIError("Unexpected SD-WAN configuration status response")
+        return _sdwan_validate(
+            SDWANConfigStatus,
+            _sdwan_object(data, "configuration status", status=True),
+            "configuration status",
+        )
 
 
 # Host Management Tools (spec pagination: pageSize, nextToken)

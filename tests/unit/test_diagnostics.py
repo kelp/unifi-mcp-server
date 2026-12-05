@@ -302,11 +302,12 @@ class TestGetSpeedTestHistory:
             assert body["attrs"] == ["time", "xput_download", "xput_upload", "latency"]
             assert body["end"] > body["start"]
 
-            assert len(result) == 2
-            assert result[0]["download_speed_mbps"] == 935.0
-            assert result[0]["upload_speed_mbps"] == 918.0
-            assert result[0]["ping_ms"] == 12
-            assert result[0]["timestamp"].startswith("2026-")
+            assert len(result["results"]) == 2
+            assert result["results"][0]["download_speed_mbps"] == 935.0
+            assert result["results"][0]["upload_speed_mbps"] == 918.0
+            assert result["results"][0]["ping_ms"] == 12
+            assert result["results"][0]["timestamp"].startswith("2026-")
+            assert "statistics_note" not in result
 
     @pytest.mark.asyncio
     async def test_get_speed_test_history_window(self, mock_settings):
@@ -324,7 +325,7 @@ class TestGetSpeedTestHistory:
 
     @pytest.mark.asyncio
     async def test_get_speed_test_history_empty(self, mock_settings):
-        """Test speed test history with empty response."""
+        """Empty history wraps to a dict carrying the N3 reset caveat."""
         mock_client = create_mock_client()
         mock_client.post = AsyncMock(return_value={"data": []})
 
@@ -333,7 +334,8 @@ class TestGetSpeedTestHistory:
 
             result = await get_speed_test_history("site-1", mock_settings)
 
-            assert result == []
+            assert result["results"] == []
+            assert "Network 11" in result["statistics_note"]
 
     @pytest.mark.asyncio
     async def test_get_speed_test_history_invalid_site_id(self, mock_settings):
@@ -354,7 +356,7 @@ class TestGetSpeedTestHistory:
 
             result = await get_speed_test_history("site-1", mock_settings)
 
-        assert [r["id"] for r in result] == ["st-1", "st-2"]
+        assert [r["id"] for r in result["results"]] == ["st-1", "st-2"]
 
     @pytest.mark.asyncio
     async def test_get_speed_test_history_rejects_bad_hours(self, mock_settings):
@@ -594,7 +596,8 @@ class TestGetHistoricalStats:
         assert "cu_total" not in body["attrs"]
         assert body["end"] - body["start"] == 48 * 3600 * 1000
         assert "macs" not in body
-        assert [s["time"] for s in result] == [1000, 2000]
+        assert [s["time"] for s in result["samples"]] == [1000, 2000]
+        assert "statistics_note" not in result
 
     @pytest.mark.asyncio
     async def test_mac_filter_and_custom_attrs_get_time_added(self, mock_settings):
@@ -624,6 +627,18 @@ class TestGetHistoricalStats:
             await get_historical_stats("default", mock_settings, subject="switch")
         with pytest.raises(ValidationError, match="hours"):
             await get_historical_stats("default", mock_settings, hours=0)
+
+    @pytest.mark.asyncio
+    async def test_empty_archive_carries_the_statistics_reset_note(self, mock_settings):
+        """N3: an empty series is expected right after a Network 11 upgrade."""
+        client = create_mock_client()
+        client.post = AsyncMock(return_value={"data": []})
+
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats("default", mock_settings)
+
+        assert result["samples"] == []
+        assert "Network 11" in result["statistics_note"]
 
 
 class TestStartSpectrumScan:
@@ -690,3 +705,387 @@ class TestReviewFollowUps:
 
         client.post.assert_called_once()
         assert result["success"] is True
+
+
+class TestNetwork11StatisticsEngine:
+    @pytest.fixture
+    def local_settings(self):
+        settings = MagicMock()
+        settings.log_level = "INFO"
+        settings.get_v2_global_api_path = MagicMock(
+            side_effect=lambda endpoint: f"/proxy/network/v2/api/{endpoint.lstrip('/')}"
+        )
+        return settings
+
+    @pytest.mark.asyncio
+    async def test_get_statistics_source_modern_string(self, local_settings):
+        from src.tools.diagnostics import get_statistics_source
+
+        client = create_mock_client()
+        client.get = AsyncMock(return_value="MODERN")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_statistics_source(local_settings)
+        client.get.assert_awaited_once_with("/proxy/network/v2/api/stats/source")
+        assert result == {"source": "MODERN"}
+
+    @pytest.mark.asyncio
+    async def test_get_recent_statistics_series(self, local_settings):
+        from src.tools.diagnostics import get_recent_statistics_series
+
+        client = create_mock_client()
+        client.get = AsyncMock(
+            return_value=[
+                {
+                    "siteId": "abc",
+                    "series": [{"timestamp": 1, "duration": 300000, "rxBytes": 10.0}],
+                }
+            ]
+        )
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_recent_statistics_series(
+                "abc", local_settings, schema="wanBySite", period="HOUR", end_ms=1_700_000_000_000
+            )
+        client.get.assert_awaited_once()
+        args, kwargs = client.get.await_args
+        assert args[0] == "/proxy/network/v2/api/stats/recent/series"
+        assert kwargs["params"]["schema"] == "wanBySite"
+        assert kwargs["params"]["period"] == "HOUR"
+        assert kwargs["params"]["filter"] == "siteId.eq('abc')"
+        assert result["data"][0]["siteId"] == "abc"
+
+    @pytest.mark.asyncio
+    async def test_rejects_bad_period(self, local_settings):
+        from src.tools.diagnostics import get_recent_statistics_series
+
+        with pytest.raises(ValidationError, match="period"):
+            await get_recent_statistics_series("abc", local_settings, period="MINUTE", end_ms=1)
+
+    @pytest.mark.asyncio
+    async def test_get_statistics_source_from_dict(self, local_settings):
+        from src.tools.diagnostics import get_statistics_source
+
+        client = create_mock_client()
+        client.get = AsyncMock(return_value={"source": "legacy"})
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_statistics_source(local_settings)
+        assert result == {"source": "LEGACY"}
+
+    @pytest.mark.asyncio
+    async def test_get_statistics_source_nested_data(self, local_settings):
+        from src.tools.diagnostics import get_statistics_source
+
+        client = create_mock_client()
+        client.get = AsyncMock(return_value={"data": {"source": "MODERN"}})
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_statistics_source(local_settings)
+        assert result == {"source": "MODERN"}
+
+    @pytest.mark.asyncio
+    async def test_get_statistics_source_rejects_unknown(self, local_settings):
+        from src.tools.diagnostics import get_statistics_source
+
+        client = create_mock_client()
+        client.get = AsyncMock(return_value=123)
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            with pytest.raises(ValidationError, match="Unexpected statistics source"):
+                await get_statistics_source(local_settings)
+
+    @pytest.mark.asyncio
+    async def test_series_accepts_comma_values_and_envelope(self, local_settings):
+        from src.tools.diagnostics import get_recent_statistics_series
+
+        client = create_mock_client()
+        client.get = AsyncMock(return_value={"data": [{"siteId": "abc", "series": []}]})
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_recent_statistics_series(
+                "abc",
+                local_settings,
+                values="rxBytes,txBytes",
+                end_ms=1,
+            )
+        assert result["values"] == ["rxBytes", "txBytes"]
+        assert result["data"][0]["siteId"] == "abc"
+
+    @pytest.mark.asyncio
+    async def test_series_rejects_bad_inputs(self, local_settings):
+        from src.tools.diagnostics import get_recent_statistics_series
+
+        with pytest.raises(ValidationError, match="schema"):
+            await get_recent_statistics_series(
+                "abc", local_settings, schema="wan-by-site", end_ms=1
+            )
+        with pytest.raises(ValidationError, match="end_ms"):
+            await get_recent_statistics_series("abc", local_settings, end_ms=-1)
+        with pytest.raises(ValidationError, match="empty"):
+            await get_recent_statistics_series("abc", local_settings, values=[], end_ms=1)
+        with pytest.raises(ValidationError, match="unique"):
+            await get_recent_statistics_series(
+                "abc", local_settings, values=["rxBytes", "rxBytes"], end_ms=1
+            )
+        with pytest.raises(ValidationError, match="identifier"):
+            await get_recent_statistics_series("abc", local_settings, values=["rx bytes"], end_ms=1)
+
+    @pytest.mark.asyncio
+    async def test_series_empty_when_response_is_not_a_collection(self, local_settings):
+        from src.tools.diagnostics import get_recent_statistics_series
+
+        client = create_mock_client()
+        client.get = AsyncMock(return_value=None)
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_recent_statistics_series("abc", local_settings, end_ms=1)
+        assert result["data"] == []
+
+
+class TestHistoricalStatsSource:
+    """Item 4: the MODERN statistics engine as a read path of get_historical_stats.
+
+    Mock-tested only. ``stats/source`` = ``"LEGACY"`` is observed live on
+    Network 10.6.111; the MODERN answer and the series row shape are not.
+    """
+
+    SERIES_PATH = "/proxy/network/v2/api/stats/recent/series"
+    SOURCE_PATH = "/proxy/network/v2/api/stats/source"
+
+    @pytest.fixture
+    def gateway_settings(self):
+        from src.config import APIType
+
+        settings = MagicMock()
+        settings.log_level = "INFO"
+        settings.api_type = APIType.LOCAL
+        settings.get_v2_global_api_path = MagicMock(
+            side_effect=lambda endpoint: f"/proxy/network/v2/api/{endpoint.lstrip('/')}"
+        )
+        return settings
+
+    @staticmethod
+    def _client(source_answer, series_answer=None):
+        client = create_mock_client()
+
+        async def get(path, params=None):
+            if path.endswith("stats/source"):
+                if isinstance(source_answer, Exception):
+                    raise source_answer
+                return source_answer
+            return series_answer if series_answer is not None else {"data": []}
+
+        client.get = AsyncMock(side_effect=get)
+        client.post = AsyncMock(return_value={"data": [{"time": 1, "wan-rx_bytes": 5}]})
+        return client
+
+    @pytest.mark.asyncio
+    async def test_default_stays_legacy_and_never_probes(self, gateway_settings):
+        client = self._client("MODERN")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats("default", gateway_settings, subject="site")
+        client.get.assert_not_awaited()
+        assert client.post.call_args[0][0] == "/ea/sites/default/stat/report/hourly.site"
+        assert result["source"] == "LEGACY"
+        assert result["samples"] == [{"time": 1, "wan-rx_bytes": 5}]
+
+    @pytest.mark.asyncio
+    async def test_auto_on_a_legacy_controller_reads_the_archive(self, gateway_settings):
+        """The live 10.6.111 answer is the bare JSON string "LEGACY"."""
+        client = self._client("LEGACY")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", gateway_settings, subject="site", source="auto"
+            )
+        client.get.assert_awaited_once_with(self.SOURCE_PATH)
+        client.post.assert_awaited_once()
+        assert result["source"] == "LEGACY"
+
+    @pytest.mark.asyncio
+    async def test_auto_treats_a_missing_source_route_as_legacy(self, gateway_settings):
+        from src.utils.exceptions import ResourceNotFoundError
+
+        client = self._client(ResourceNotFoundError("resource", self.SOURCE_PATH))
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", gateway_settings, subject="site", source="auto"
+            )
+        assert result["source"] == "LEGACY"
+        client.post.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_auto_on_a_modern_controller_reads_wan_by_site(self, gateway_settings):
+        rows = [{"siteId": "default", "series": [{"t": 1, "rxBytes": 10, "txBytes": 4}]}]
+        client = self._client("MODERN", {"data": rows})
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", gateway_settings, subject="site", hours=24, source="auto"
+            )
+        client.post.assert_not_awaited()
+        series_call = client.get.await_args_list[-1]
+        assert series_call.args[0] == self.SERIES_PATH
+        params = series_call.kwargs["params"]
+        assert params["schema"] == "wanBySite"
+        assert params["period"] == "DAY"
+        assert params["filter"] == "siteId.eq('default')"
+        assert params["projection"] == "values(rxBytes,txBytes)"
+        assert result["source"] == "MODERN"
+        assert result["series"]["schema"] == "wanBySite"
+        assert result["series"]["data"] == rows
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("subject", ["ap", "user", "gw"])
+    async def test_auto_keeps_undocumented_subjects_on_the_archive(self, gateway_settings, subject):
+        client = self._client("MODERN")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default",
+                gateway_settings,
+                subject=subject,
+                macs="00:00:5e:00:53:07",
+                source="auto",
+            )
+        client.get.assert_not_awaited()  # no MODERN schema, so no probe either
+        assert result["source"] == "LEGACY"
+
+    @pytest.mark.asyncio
+    async def test_auto_falls_back_to_the_archive_beyond_a_month(self, gateway_settings):
+        client = self._client("MODERN")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", gateway_settings, subject="site", hours=1000, source="auto"
+            )
+        assert result["source"] == "LEGACY"
+        client.post.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_auto_off_the_local_gateway_never_probes(self, mock_settings):
+        client = self._client("MODERN")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", mock_settings, subject="site", source="auto"
+            )
+        client.get.assert_not_awaited()
+        assert result["source"] == "LEGACY"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hours", "period"), [(1, "HOUR"), (2, "DAY"), (24, "DAY"), (25, "WEEK"), (720, "MONTH")]
+    )
+    async def test_forced_modern_picks_the_smallest_covering_period(
+        self, gateway_settings, hours, period
+    ):
+        client = self._client("LEGACY")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", gateway_settings, subject="site", hours=hours, source="modern"
+            )
+        assert client.get.await_count == 1  # forced: no source probe
+        assert client.get.await_args.kwargs["params"]["period"] == period
+        assert result["series"]["period"] == period
+
+    @pytest.mark.asyncio
+    async def test_forced_modern_refusals_happen_before_any_request(
+        self, gateway_settings, mock_settings
+    ):
+        client = self._client("MODERN")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            with pytest.raises(ValidationError, match="subject"):
+                await get_historical_stats(
+                    "default", gateway_settings, subject="ap", source="modern"
+                )
+            with pytest.raises(ValidationError, match="720 hours"):
+                await get_historical_stats(
+                    "default", gateway_settings, subject="site", hours=721, source="modern"
+                )
+            with pytest.raises(ValidationError, match="local"):
+                await get_historical_stats(
+                    "default", mock_settings, subject="site", source="modern"
+                )
+            with pytest.raises(ValidationError, match="source"):
+                await get_historical_stats("default", gateway_settings, source="newest")
+        client.get.assert_not_awaited()
+        client.post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_source_is_case_insensitive(self, gateway_settings):
+        client = self._client("LEGACY")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", gateway_settings, subject="site", source=" AUTO "
+            )
+        assert result["source"] == "LEGACY"
+
+    @pytest.mark.asyncio
+    async def test_recent_series_output_is_typed(self, gateway_settings):
+        from src.models.diagnostics import RecentStatisticsSeries
+        from src.tools.diagnostics import get_recent_statistics_series
+
+        client = self._client("MODERN", [{"siteId": "default"}, "not-a-row"])
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_recent_statistics_series("default", gateway_settings, end_ms=5)
+        assert set(result) == {"schema", "period", "end_ms", "site_id", "values", "data"}
+        assert result["data"] == [{"siteId": "default"}]
+        RecentStatisticsSeries.model_validate(result)
+
+    SITE_UUID = "88f7af54-98f8-306a-a1c7-c9349722b1f6"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("kwargs", "reason"),
+        [
+            ({"macs": "00:00:5e:00:53:07"}, "macs"),
+            ({"attrs": ["num_sta"]}, "attrs"),
+            ({"site_id": SITE_UUID}, "classic site identifier"),
+        ],
+    )
+    async def test_auto_stays_legacy_for_requests_modern_cannot_honour(
+        self, gateway_settings, kwargs, reason
+    ):
+        call = {"site_id": "default", **kwargs}
+        client = self._client("MODERN")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                settings=gateway_settings, subject="site", source="auto", **call
+            )
+        client.get.assert_not_awaited()  # decided before any probe
+        client.post.assert_awaited_once()
+        assert result["source"] == "LEGACY"
+        assert reason in result["source_note"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("kwargs", "reason"),
+        [
+            ({"macs": "00:00:5e:00:53:07"}, "macs"),
+            ({"attrs": ["num_sta"]}, "attrs"),
+            ({"site_id": SITE_UUID}, "classic site identifier"),
+        ],
+    )
+    async def test_forced_modern_refuses_requests_it_cannot_honour(
+        self, gateway_settings, kwargs, reason
+    ):
+        call = {"site_id": "default", **kwargs}
+        client = self._client("MODERN")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            with pytest.raises(ValidationError, match=reason):
+                await get_historical_stats(
+                    settings=gateway_settings, subject="site", source="modern", **call
+                )
+        client.get.assert_not_awaited()
+        client.post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_plain_legacy_read_carries_no_source_note(self, gateway_settings):
+        client = self._client("LEGACY")
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", gateway_settings, subject="site", source="auto"
+            )
+        assert "source_note" not in result
+
+    @pytest.mark.asyncio
+    async def test_an_empty_modern_series_carries_the_statistics_reset_note(self, gateway_settings):
+        """N3 applies to the MODERN engine too: it starts empty after the upgrade."""
+        client = self._client("MODERN", {"data": []})
+        with patch("src.tools.diagnostics.UniFiClient", return_value=client):
+            result = await get_historical_stats(
+                "default", gateway_settings, subject="site", source="auto"
+            )
+        assert result["source"] == "MODERN"
+        assert result["series"]["data"] == []
+        assert "Network 11" in result["statistics_note"]
