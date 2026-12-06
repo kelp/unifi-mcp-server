@@ -177,6 +177,7 @@
   "get_restore_status": "read",
   "get_sdwan_config": "read",
   "get_sdwan_config_status": "read",
+  "get_security_settings": "read",
   "get_site_details": "read",
   "get_site_health_summary": "read",
   "get_site_inventory": "read",

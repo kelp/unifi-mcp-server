@@ -472,6 +472,7 @@
           "get_client_flow_aggregation",
           "get_firewall_group",
           "get_firewall_policy",
+          "get_security_settings",
           "get_site_to_site_vpn",
           "get_top_flows",
           "get_topology_statistics",

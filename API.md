@@ -1769,6 +1769,31 @@ Delete a Dynamic DNS record. Mutating operation; requires `confirm=true` unless
 - `confirm` (boolean/string, required for execution): Set true to apply
 - `dry_run` (boolean/string, optional): Preview without applying
 
+### Security Settings Tools
+
+#### `get_security_settings`
+
+Read the site settings that matter for a security review: UPnP,
+encrypted DNS (DoH), IPS mode, device SSH, Teleport, Site Magic VPN,
+SNMP, SSL inspection, remote syslog and auto-upgrade. The tool reports
+an allowlist of fields. It never returns the secrets that the same
+settings sections hold (SSH password hashes, keys, tokens). Local API
+only.
+
+**Parameters:**
+
+- `site_id` (string, required): Site identifier
+
+**Example:**
+
+```python
+result = await get_security_settings(site_id="default")
+# {"usg": {"upnp_enabled": false, ...},
+#  "doh": {"state": "manual", "server_names": [...]},
+#  "device_ssh": {"enabled": false, "password_auth_enabled": false, "key_count": 0},
+#  ...}
+```
+
 ### DNS Policy Tools
 
 DNS policies are local DNS records and forward rules on the gateway. These

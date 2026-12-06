@@ -137,6 +137,12 @@ categories come from the DPI tools.
 | `update_content_filter` | Enable/disable filter categories |
 | `delete_content_filter` | Remove a content filter |
 
+## Security Settings (local API)
+
+| Tool | Description |
+|---|---|
+| `get_security_settings` | UPnP, encrypted DNS, IPS mode, device SSH, Teleport, Site Magic VPN, SNMP, remote syslog and auto-upgrade in one read. Returns no secrets |
+
 ## Example Workflows
 
 ```

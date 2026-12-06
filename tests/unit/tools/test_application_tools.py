@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import src.tools.application as app_module
-from src.tools.application import get_application_info
+from src.config import APIType
+from src.tools.application import get_application_info, get_security_settings
 
 
 @pytest.fixture
@@ -104,3 +105,58 @@ async def test_get_application_info_empty_response(mock_settings):
         result = await get_application_info(settings=mock_settings)
 
     assert result == {"application_version": None}
+
+
+_SETTING_SECTIONS = [
+    {"key": "usg", "upnp_enabled": False, "upnp_nat_pmp_enabled": False, "mss_clamp": "auto"},
+    {"key": "doh", "state": "manual", "server_names": ["quad9"], "custom_servers": []},
+    {
+        "key": "mgmt",
+        "auto_upgrade": True,
+        "x_ssh_enabled": True,
+        "x_ssh_auth_password_enabled": False,
+        "x_ssh_keys": [{"name": "a", "key": "AAAA"}],
+        "x_ssh_password": "hunter2",
+        "x_ssh_sha512passwd": "$6$hash",
+        "x_api_token": "tok",
+    },
+    {"key": "magic_site_to_site_vpn", "enabled": True, "x_private_key": "priv"},
+]
+
+
+class TestGetSecuritySettings:
+    @pytest.mark.asyncio
+    async def test_reports_allowlisted_fields(self, mock_settings):
+        mock_settings.api_type = APIType.LOCAL
+        client = _make_client({"data": _SETTING_SECTIONS})
+        with patch.object(app_module, "UniFiClient", return_value=client):
+            result = await get_security_settings("default", mock_settings)
+
+        client.get.assert_awaited_once_with("/ea/sites/default/get/setting")
+        assert result["usg"] == {"upnp_enabled": False, "upnp_nat_pmp_enabled": False}
+        assert result["doh"] == {"state": "manual", "server_names": ["quad9"]}
+        assert result["mgmt"] == {"auto_upgrade": True}
+        assert result["magic_site_to_site_vpn"] == {"enabled": True}
+        assert result["device_ssh"] == {
+            "enabled": True,
+            "password_auth_enabled": False,
+            "key_count": 1,
+        }
+        assert "snmp" not in result
+
+    @pytest.mark.asyncio
+    async def test_never_returns_secrets(self, mock_settings):
+        mock_settings.api_type = APIType.LOCAL
+        client = _make_client(_SETTING_SECTIONS)
+        with patch.object(app_module, "UniFiClient", return_value=client):
+            result = await get_security_settings("default", mock_settings)
+
+        text = repr(result)
+        for secret in ("hunter2", "$6$hash", "tok", "priv", "AAAA"):
+            assert secret not in text
+
+    @pytest.mark.asyncio
+    async def test_requires_local_api(self, mock_settings):
+        mock_settings.api_type = APIType.CLOUD_V1
+        with pytest.raises(NotImplementedError):
+            await get_security_settings("default", mock_settings)

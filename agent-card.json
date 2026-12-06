@@ -57,7 +57,7 @@
       "For destructive skills, supply confirm=true and optional dry_run=true for preview."
     ],
     "readOnly": false,
-    "readToolCount": 220,
+    "readToolCount": 221,
     "resourceCount": 6,
     "resources": [
       {
@@ -1290,7 +1290,7 @@
         "toolName": "health_check"
       }
     ],
-    "toolCount": 387,
+    "toolCount": 388,
     "toolsManifestUrl": "/a2a/discover",
     "writeToolCount": 110
   },
@@ -14268,6 +14268,47 @@
         "type": "object"
       },
       "name": "get_sdwan_config_status",
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      }
+    },
+    {
+      "description": "Get the site settings that matter for a security review.\n\nReads the legacy ``get/setting`` sections and reports UPnP, encrypted\nDNS (DoH), IPS mode, device SSH, Teleport, Site Magic VPN, SNMP, SSL\ninspection, remote syslog and auto-upgrade. Secrets in those sections\n(SSH password hashes, keys, tokens) are never returned. Device SSH is\nreported as ``enabled``, ``password_auth_enabled`` and ``key_count``.\n\nOnly available with the local gateway API (api_type=\"local\").",
+      "examples": [
+        {
+          "arguments": {
+            "site_id": "example-id"
+          },
+          "tool": "get_security_settings"
+        }
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "controller": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Controller to run against (see list_controllers). Defaults to the controller chosen with select_controller, then the server default."
+          },
+          "site_id": {
+            "description": "Site identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "site_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_security_settings",
       "outputSchema": {
         "additionalProperties": true,
         "type": "object"
