@@ -494,6 +494,41 @@ async def test_update_wlan_password(mock_settings):
 
 
 @pytest.mark.asyncio
+async def test_update_wlan_wpa3_sends_wpa3_only_fields(mock_settings):
+    """wpa_mode="wpa3" becomes wpa2 + WPA3 support, no transition, PMF required."""
+    existing_wlan = {
+        "_id": "wlan1",
+        "name": "Home WiFi",
+        "security": "wpapsk",
+        "wpa_mode": "wpa2",
+        "wpa3_support": True,
+        "wpa3_transition": True,
+        "pmf_mode": "optional",
+    }
+    mock_client = MagicMock()
+    mock_client.authenticate = AsyncMock()
+    mock_client.get = AsyncMock(return_value={"data": [existing_wlan]})
+    mock_client.put = AsyncMock(return_value={"data": [existing_wlan]})
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+
+    with patch.object(wifi_module, "UniFiClient", return_value=mock_client):
+        await update_wlan(
+            site_id="default",
+            wlan_id="wlan1",
+            settings=mock_settings,
+            wpa_mode="wpa3",
+            confirm=True,
+        )
+
+    json_data = mock_client.put.call_args[1]["json_data"]
+    assert json_data["wpa_mode"] == "wpa2"
+    assert json_data["wpa3_support"] is True
+    assert json_data["wpa3_transition"] is False
+    assert json_data["pmf_mode"] == "required"
+
+
+@pytest.mark.asyncio
 async def test_update_wlan_settings(mock_settings):
     """Test updating multiple WLAN settings."""
     existing_wlan = {

@@ -538,7 +538,14 @@ async def update_wlan(
                 update_data["enabled"] = enabled
             if is_guest is not None:
                 update_data["is_guest"] = is_guest
-            if wpa_mode is not None:
+            if wpa_mode == "wpa3":
+                # The controller rejects wpa_mode="wpa3". WPA3-only is
+                # wpa2 + wpa3_support, no transition, PMF required.
+                update_data["wpa_mode"] = "wpa2"
+                update_data["wpa3_support"] = True
+                update_data["wpa3_transition"] = False
+                update_data["pmf_mode"] = "required"
+            elif wpa_mode is not None:
                 update_data["wpa_mode"] = wpa_mode
             if wpa_enc is not None:
                 update_data["wpa_enc"] = wpa_enc
